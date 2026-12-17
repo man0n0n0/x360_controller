@@ -62,7 +62,7 @@ python3 software/raspberrypi_control_ui/record.py /dev/ttyACM0
 ```
 
 - **Interface** — `record.py` dessine la manette avec la disposition
-  réelle des touches (relevée sur `software/raspberrypi_control_ui/Xbox Navigation.png`). Seuls la croix,
+  réelle des touches d'une manette Xbox 360. Seuls la croix,
   les boutons A/B/X/Y, les deux sticks et les gâchettes LT/RT pilotent quelque
   chose. Sticks et gâchettes se tirent à la souris et reviennent à zéro au
   relâchement. LB/RB, Back, Guide et Start sont dessinés mais inactifs.

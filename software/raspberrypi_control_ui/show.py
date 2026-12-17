@@ -12,7 +12,7 @@ ends.
 
 Press ESC or Q at any time to stop.
 
-Sequence files are the ones recorded by control_host.py — same format,
+Sequence files are the ones recorded by record.py — same format,
 no conversion step.
 
 REQUIREMENTS
@@ -56,8 +56,8 @@ import time
 # Settings — edit these for the installation, or pass them on the
 # command line, which overrides them.
 # ---------------------------------------------------------------------
-VIDEO = "caption.webm"          # video file to play
-SEQUENCE = "caption.json"      # sequence recorded with control_host.py
+VIDEO = "gameplay1.webm"        # video file to play
+SEQUENCE = "gameplay1.json"     # sequence recorded with record.py
 PORT = "/dev/ttyACM0"       # USB serial port of the controller
 
 FULLSCREEN = True           # False gives a window, useful while setting up
@@ -84,7 +84,7 @@ NEUTRAL = {"joyL": [0.0, 0.0], "joyR": [0.0, 0.0],
 # Controller link — newline-delimited JSON over USB serial.
 #
 # Deliberately a self-contained copy rather than an import from
-# control_host.py: that module pulls in Tk, and this program is meant to
+# record.py: that module pulls in Tk, and this program is meant to
 # run on an installation machine that may have nothing but pygame
 # installed. Thirty lines of duplication buys one file with no desktop
 # dependencies.

@@ -12,7 +12,7 @@ line: same servo drivers, same pins, same angles, same calibration mode
 on the BOOT button. Only the transport differs — there is no Wi-Fi AP,
 no HTTP server, no WebSocket and no embedded browser UI. A master
 program on a Linux host drives the rig over the native USB CDC port
-instead (see control_host.py).
+instead (see software/raspberrypi_control_ui/record.py).
 
 WHY USB IS THE FASTER LINK, NOT THE SLOWER ONE:
   The Wi-Fi build spends most of its latency budget on radio, not on

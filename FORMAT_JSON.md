@@ -1,7 +1,7 @@
 # Format des séquences JSON
 
 Une séquence décrit les mouvements de la manette dans le temps. Le même
-fichier est écrit par `control_host.py` et lu par `control_host.py` et
+fichier est écrit par `record.py` et lu par `record.py` et
 `show.py` 
 
 ## Structure
@@ -77,7 +77,7 @@ jusqu'à la fin de la séquence.
 - Les entrées doivent être **triées par temps croissant**.
 - Les valeurs sont bornées ; au-delà, l'ESP32 les ramène dans l'intervalle.
 - Un fichier peut être modifié à la main : c'est du JSON ordinaire.
-- Une entrée vide `[t, {}]` ne change rien ; `control_host.py` en ajoute
+- Une entrée vide `[t, {}]` ne change rien ; `record.py` en ajoute
   une à la fin d'un enregistrement pour que la boucle dure jusqu'à l'arrêt
   du rec, pas seulement jusqu'au dernier geste.
 - Il est prudent de terminer une séquence en remettant tout au neutre,
@@ -105,7 +105,7 @@ une liaison série derrière une puce d'adaptation, et les données passent
 import json, time, serial
 
 PORT = "/dev/ttyACM0"
-SEQUENCE = "show.json"
+SEQUENCE = "gameplay1.json"
 
 NEUTRE = {"joyL": [0, 0], "joyR": [0, 0], "trigL": 0.0, "trigR": 0.0,
           "button": None, "arrow": None}

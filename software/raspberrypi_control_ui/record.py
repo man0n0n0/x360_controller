@@ -5,8 +5,8 @@ Drives the ESP32-C3 controller rig over USB serial: a live Tk interface
 with the same layout as the old browser UI, plus a recorder that
 captures a session to disk and replays it with its original timing.
 
-    python3 control_host.py                 # pick the port in the UI
-    python3 control_host.py /dev/ttyACM0    # or name it up front
+    python3 record.py                 # pick the port in the UI
+    python3 record.py /dev/ttyACM0    # or name it up front
 
 Requires pyserial (`pip install pyserial`); Tk comes with CPython.
 
@@ -75,9 +75,9 @@ except ImportError:
 FLUSH_MS = 30        # outgoing coalescing interval (~33 Hz)
 HEARTBEAT_MS = 400   # must stay well under the device's LINK_TIMEOUT_MS
 
-# Controller drawing. Every position below is a pixel coordinate in the
-# reference picture "Xbox Navigation.png" (next to this file), scaled by S
-# and shifted by (OX, OY), so the layout on screen matches the real pad.
+# Controller drawing. Every position below is a pixel coordinate on a
+# 1920x1080 front view of an Xbox 360 controller, scaled by S and shifted
+# by (OX, OY), so the layout on screen matches the real pad.
 S = 0.8
 OX, OY = 430, 160
 
