@@ -1,8 +1,8 @@
 # Format des séquences JSON
 
 Une séquence décrit les mouvements de la manette dans le temps. Le même
-fichier est utilisé par `record.py` (écriture), `show.py` et
-`control_host.py` (lecture) 
+fichier est écrit par `control_host.py` et lu par `control_host.py` et
+`show.py` 
 
 ## Structure
 
@@ -10,7 +10,7 @@ fichier est utilisé par `record.py` (écriture), `show.py` et
 {
   "version": 1,
   "channels": ["joyL", "joyR", "trigL", "trigR",
-               "motorA", "motorB", "button", "arrow"],
+               "button", "arrow"],
   "duration": 29.2813,
   "frames": [
     [2.0284, {"arrow": "up"}],
@@ -48,12 +48,15 @@ gauche bouge ne contient que des lignes `joyL`.
 |---|---|---|
 | `joyL`, `joyR` | `[x, y]`, chacun de `-1.0` à `1.0` | sticks gauche et droit |
 | `trigL`, `trigR` | `0.0` à `1.0` | gâchettes LT et RT (`0.0` = relâchée) |
-| `motorA`, `motorB` | `0.0` à `1.0` | intensité des moteurs de vibration |
 | `button` | `"A"`, `"B"`, `"X"`, `"Y"` ou `null` | bouton maintenu ; `null` = relâché |
 | `arrow` | `"left"`, `"up"`, `"down"`, `"right"` ou `null` | croix directionnelle (4 directions) |
 
 Pour `joyL` / `joyR` : `x` négatif vers la gauche, `y` négatif vers le
 haut.
+
+`motorA` / `motorB` (moteurs de vibration, `0.0` à `1.0`) sont **legacy** :
+les anciennes séquences qui les contiennent restent valides, le firmware
+ignore simplement ces clés.
 
 ## Appuis et relâchements
 
@@ -74,12 +77,15 @@ jusqu'à la fin de la séquence.
 - Les entrées doivent être **triées par temps croissant**.
 - Les valeurs sont bornées ; au-delà, l'ESP32 les ramène dans l'intervalle.
 - Un fichier peut être modifié à la main : c'est du JSON ordinaire.
+- Une entrée vide `[t, {}]` ne change rien ; `control_host.py` en ajoute
+  une à la fin d'un enregistrement pour que la boucle dure jusqu'à l'arrêt
+  du rec, pas seulement jusqu'au dernier geste.
 - Il est prudent de terminer une séquence en remettant tout au neutre,
-  pour ne pas laisser un moteur ou une gâchette engagé.
+  pour ne pas laisser un bouton ou une gâchette engagé.
 
 ```json
 [29.28, {"joyL": [0, 0], "joyR": [0, 0], "trigL": 0.0, "trigR": 0.0,
-         "motorA": 0.0, "motorB": 0.0, "button": null, "arrow": null}]
+         "button": null, "arrow": null}]
 ```
 
 ## Envoyer une séquence par USB
@@ -102,7 +108,7 @@ PORT = "/dev/ttyACM0"
 SEQUENCE = "show.json"
 
 NEUTRE = {"joyL": [0, 0], "joyR": [0, 0], "trigL": 0.0, "trigR": 0.0,
-          "motorA": 0.0, "motorB": 0.0, "button": None, "arrow": None}
+          "button": None, "arrow": None}
 
 frames = json.load(open(SEQUENCE))["frames"]
 ser = serial.Serial(PORT, 115200, timeout=0.1)

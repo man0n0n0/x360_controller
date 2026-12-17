@@ -57,7 +57,7 @@ import time
 # command line, which overrides them.
 # ---------------------------------------------------------------------
 VIDEO = "caption.webm"          # video file to play
-SEQUENCE = "show.json"      # sequence recorded with control_host.py
+SEQUENCE = "caption.json"      # sequence recorded with control_host.py
 PORT = "/dev/ttyACM0"       # USB serial port of the controller
 
 FULLSCREEN = True           # False gives a window, useful while setting up
