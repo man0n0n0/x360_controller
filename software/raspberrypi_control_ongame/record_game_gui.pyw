@@ -9,6 +9,10 @@ process, showing its output. A recording is ended through the child's
 stdin ("q"), since Ctrl+C cannot be sent to a child process on Windows;
 the recorder then finalises the video and writes the JSON itself.
 Recordings go to the enregistrements/ folder next to this file.
+
+Any error on start-up or in a button is shown in a dialog, printed to the
+console and written to erreur.txt next to this file: launched without a
+console (pythonw), a crash would otherwise vanish without a trace.
 """
 
 import os
@@ -17,16 +21,50 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk, messagebox
+import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ERROR_LOG = os.path.join(HERE, "erreur.txt")
+
+
+def report_error(text):
+    """Make an error visible whichever way the window was launched."""
+    try:
+        with open(ERROR_LOG, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+    if sys.stderr:
+        print(text, file=sys.stderr)
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk._default_root or tk.Tk()
+        if root is not tk._default_root:
+            root.withdraw()
+        messagebox.showerror("Enregistrer une partie",
+                             text[-1500:] + "\n\n(copie dans %s)" % ERROR_LOG)
+    except Exception:
+        pass
+
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+except Exception:
+    report_error(traceback.format_exc())
+    sys.exit(1)
+
 OUT_DIR = os.path.join(HERE, "enregistrements")
 SCRIPT = os.path.join(HERE, "record_game.py")
 WINDOWS = os.name == "nt"
 
 sys.path.insert(0, HERE)
-import record_game  # noqa: E402  (sources and devices, same code as the CLI)
+try:
+    import record_game  # noqa: E402  (sources and devices, same code as the CLI)
+except BaseException:
+    report_error(traceback.format_exc())
+    sys.exit(1)
 
 
 def python_exe():
@@ -94,6 +132,10 @@ class App(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._quit)
         self.after(100, self._poll)
+
+    def report_callback_exception(self, *exc):
+        # Errors in a button or a timer: shown instead of lost.
+        report_error("".join(traceback.format_exception(*exc)))
 
     # -- child process --------------------------------------------------
     def _new_name(self):
@@ -246,4 +288,8 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    try:
+        App().mainloop()
+    except Exception:
+        report_error(traceback.format_exc())
+        sys.exit(1)

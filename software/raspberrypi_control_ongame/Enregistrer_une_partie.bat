@@ -40,8 +40,19 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 
 :run
-start "" ".venv\Scripts\pythonw.exe" "%~dp0record_game_gui.pyw"
+title Enregistrer une partie
+echo La fenetre d'enregistrement s'ouvre. Laissez ce terminal ouvert :
+echo il se ferme tout seul quand on ferme la fenetre.
+"%VPY%" "%~dp0record_game_gui.pyw"
+if errorlevel 1 goto crashed
 exit /b 0
+
+:crashed
+echo.
+echo La fenetre s'est fermee sur une erreur : le detail est ci-dessus
+echo et dans le fichier erreur.txt. Envoyez une capture de ce terminal.
+pause
+exit /b 1
 
 :no_python
 echo.
