@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""Ghost-player show — full-screen video with a synchronised controller sequence
+"""Ghost-player show — video with a synchronised controller sequence
 
-Plays a video full screen and, on the same clock, replays a recorded
-movement sequence on the controller rig over USB. Made for unattended
-installation use: it starts, it runs, it leaves the rig safe when it
-ends.
+Plays a recorded game (video + sequence JSON) and, on the same clock,
+replays the controller movements on the rig over USB. Two uses:
 
-    python3 show.py                                   # uses the settings below
-    python3 show.py film.mp4 sequence.json            # or name them
-    python3 show.py film.mp4 sequence.json /dev/ttyACM0
+  - preview, on Windows or Linux: a window, the recorded controller
+    drawn over the picture to check the sync, looping, no rig needed.
+    It is what the "Prévisualiser" button of record_game_gui.pyw opens;
+  - show: full screen for the installation, the rig driven over USB.
 
-Press ESC or Q at any time to stop.
+    python3 show.py --preview                         # pick a recording in a dialog
+    python3 show.py partie1.mp4 --preview             # partie1.json is found next to it
+    python3 show.py film.mp4 sequence.json /dev/ttyACM0   # installation, full screen
+    py show.py film.mp4 sequence.json COM3            # Windows
 
-Sequence files are the ones recorded by record.py — same format,
-no conversion step.
+Keys: ESC or Q (or Ctrl+C) stop, O shows / hides the controller overlay.
+
+Sequence files are the ones written by record_game.py and record.py,
+same format, no conversion step.
 
 REQUIREMENTS
-    pip install pygame pyserial
-    ffmpeg (with ffprobe) on the PATH — `sudo apt install ffmpeg`
+    pip install pygame-ce (or pygame), plus pyserial to drive the rig.
+    ffmpeg on the PATH, or `pip install imageio-ffmpeg`: the Windows
+    launcher installs all of it. ffprobe is not needed.
 
 WHY FFMPEG AND NOT A PYTHON VIDEO LIBRARY
     pygame cannot decode video on its own. The usual alternative,
     opencv-python, is a ~90 MB dependency whose only job here would be
-    decoding a file, and it still cannot play the soundtrack. ffmpeg is
-    already present on virtually every Linux machine, decodes anything,
-    and scales the picture to the screen for free — so it does the
-    decoding and pygame does nothing but display finished frames.
+    decoding a file, and it still cannot play the soundtrack. ffmpeg
+    decodes anything and scales the picture to the screen for free — so
+    it does the decoding and pygame does nothing but display finished
+    frames.
 
 HOW SYNC WORKS
     One monotonic clock is started the moment the first frame is shown.
@@ -44,8 +49,11 @@ SAFETY
     still passages of a sequence.
 """
 
+import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,14 +64,16 @@ import time
 # Settings — edit these for the installation, or pass them on the
 # command line, which overrides them.
 # ---------------------------------------------------------------------
-VIDEO = "game_20261218_192552.mp4"        # video file to play
-SEQUENCE = "game_20261218_192552.json"     # sequence recorded with record.py
-PORT = "/dev/ttyACM0"       # USB serial port of the controller
+VIDEO = "game_20261218_193515.mp4"        # video file to play
+SEQUENCE = "game_20261218_193515.json"     # sequence recorded with record.py
+# USB serial port of the controller; on Windows, see Device Manager.
+PORT = "COM3" if os.name == "nt" else "/dev/ttyACM0"
 
 FULLSCREEN = True           # False gives a window, useful while setting up
 LOOP = False                # True restarts video and sequence together
 MAX_FPS = 30                # cap the decoded frame rate; 0 = play at source rate
 HEARTBEAT = 0.4             # seconds; must stay well under the 1.5 s failsafe
+PREVIEW_SIZE = (1280, 720)  # window size in preview
 
 # MAX_FPS matters on small machines. Frames cross from ffmpeg to pygame
 # as raw RGB, so the pipe carries width x height x 3 bytes per frame:
@@ -78,6 +88,24 @@ NEUTRAL = {"joyL": [0.0, 0.0], "joyR": [0.0, 0.0],
            "trigL": 0.0, "trigR": 0.0,
            "motorA": 0.0, "motorB": 0.0,
            "button": None, "arrow": None}
+
+WINDOWS = os.name == "nt"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Children get no console window of their own (the preview may run
+# under pythonw, where every ffmpeg call would flash one).
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+
+
+def find_ffmpeg():
+    """ffmpeg from the PATH, else the one bundled by pip's imageio-ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        sys.exit("ffmpeg is required: install it, or pip install imageio-ffmpeg")
 
 
 # ---------------------------------------------------------------------
@@ -127,29 +155,51 @@ class Link:
             pass
 
 
+class NoLink:
+    """Stand-in when no rig is connected: the preview still plays."""
+
+    def send(self, obj):
+        pass
+
+    def close(self):
+        pass
+
+
+def open_link(port, required):
+    """The rig on `port`, or NoLink if it cannot be reached and the rig is
+    optional (preview). An installation run (required) stops instead."""
+    try:
+        return Link(port)
+    except ImportError:
+        why = "pyserial is not installed (pip install pyserial)"
+    except Exception as e:
+        why = "cannot open %s: %s" % (port, e)
+    if required:
+        sys.exit(why)
+    print("no controller rig: %s. Preview only." % why, file=sys.stderr)
+    return NoLink()
+
+
 # ---------------------------------------------------------------------
 # Video
 # ---------------------------------------------------------------------
-def probe(path):
-    """Return (width, height, fps, has_audio) for a video file."""
-    def ff(*args):
-        return subprocess.run(["ffprobe", "-v", "error"] + list(args) + [path],
-                              capture_output=True, text=True).stdout.strip()
-
-    dims = ff("-select_streams", "v:0", "-show_entries",
-              "stream=width,height,r_frame_rate", "-of", "csv=p=0")
-    if not dims:
+def probe(ffmpeg, path):
+    """Return (width, height, fps, has_audio), read from ffmpeg's own
+    description of the file: no ffprobe, which imageio-ffmpeg lacks."""
+    out = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
+                         text=True, errors="replace", **NO_WINDOW).stderr
+    video = re.search(r"Stream #.*?Video:.*", out)
+    if not video:
         sys.exit("no video stream found in %s" % path)
-    w, h, rate = dims.split(",")[:3]
-    # ffprobe reports frame rate as a fraction, e.g. "30000/1001".
-    num, _, den = rate.partition("/")
-    fps = float(num) / float(den or 1)
-    has_audio = bool(ff("-select_streams", "a:0",
-                        "-show_entries", "stream=index", "-of", "csv=p=0"))
-    return int(w), int(h), fps, has_audio
+    line = video.group(0)
+    w, h = (int(v) for v in re.search(r"\b(\d{2,5})x(\d{2,5})\b", line).groups())
+    rate = re.search(r"([\d.]+) (?:fps|tbr)", line)
+    fps = float(rate.group(1)) if rate else 30.0
+    has_audio = bool(re.search(r"Stream #.*?Audio:", out))
+    return w, h, fps, has_audio
 
 
-def open_video(path, width, height, fps):
+def open_video(ffmpeg, path, width, height, fps):
     """Start ffmpeg decoding to raw RGB frames on stdout.
 
     The picture is scaled to the screen and letterboxed by ffmpeg, so
@@ -168,21 +218,21 @@ def open_video(path, width, height, fps):
     # complaints would print over the customer's console every time. A
     # genuinely unplayable file is caught by probe() before we get here.
     return subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", path, "-vf", scale,
+        [ffmpeg, "-v", "error", "-i", path, "-vf", scale,
          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 8)
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 8, **NO_WINDOW)
 
 
-def extract_audio(path):
+def extract_audio(ffmpeg, path):
     """Decode the soundtrack to a temporary WAV, or None if there is no
     audio track. Extracted up front rather than streamed: pygame's mixer
     wants a file, and one pass over the audio costs a second or two at
     startup instead of risking a stall mid-show."""
     wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     wav.close()
-    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path,
+    r = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", path,
                         "-vn", "-ac", "2", "-ar", "44100", wav.name],
-                       capture_output=True)
+                       capture_output=True, **NO_WINDOW)
     if r.returncode != 0 or os.path.getsize(wav.name) == 0:
         os.unlink(wav.name)
         return None
@@ -224,49 +274,147 @@ def heartbeat(link, stop):
 
 
 # ---------------------------------------------------------------------
+# Controller overlay (preview)
+# ---------------------------------------------------------------------
+FACE = {"A": (87, 179, 91), "B": (220, 78, 75), "X": (61, 134, 242), "Y": (238, 189, 34)}
+DIM, LIT, BG = (90, 90, 100), (235, 235, 240), (16, 16, 18, 190)
+
+
+def draw_overlay(pygame, screen, state, t, duration, font):
+    """The recorded controller state at time t, bottom left: sticks,
+    triggers, d-pad and face buttons, lit when active."""
+    k = screen.get_height() / 720.0
+    W, H = int(380 * k), int(150 * k)
+    panel = pygame.Surface((W, H), pygame.SRCALPHA)
+    panel.fill(BG)
+
+    def P(x, y):
+        return int(x * k), int(y * k)
+
+    def stick(cx, value):
+        c, r = P(cx, 90), int(42 * k)
+        pygame.draw.circle(panel, DIM, c, r, max(1, int(2 * k)))
+        x, y = value
+        lit = abs(x) > 0.01 or abs(y) > 0.01
+        pygame.draw.circle(panel, LIT if lit else DIM,
+                           (c[0] + int(x * 30 * k), c[1] + int(y * 30 * k)), int(14 * k))
+
+    def trigger(x0, value):
+        pygame.draw.rect(panel, DIM, (*P(x0, 32), int(84 * k), int(10 * k)), max(1, int(k)))
+        if value > 0:
+            pygame.draw.rect(panel, LIT, (*P(x0, 32), int(84 * k * value), int(10 * k)))
+
+    stick(55, state["joyL"])
+    stick(325, state["joyR"])
+    trigger(13, state["trigL"])
+    trigger(283, state["trigR"])
+    # D-pad: a cross, the held arm lit.
+    for name, (dx, dy) in (("up", (0, -1)), ("down", (0, 1)),
+                           ("left", (-1, 0)), ("right", (1, 0))):
+        x, y = P(145 + dx * 18, 90 + dy * 18)
+        s = int(16 * k)
+        pygame.draw.rect(panel, LIT if state["arrow"] == name else DIM,
+                         (x - s // 2, y - s // 2, s, s))
+    # Face buttons in their diamond.
+    for name, (dx, dy) in (("Y", (0, -1)), ("A", (0, 1)), ("X", (-1, 0)), ("B", (1, 0))):
+        c, r = P(235 + dx * 22, 90 + dy * 22), int(11 * k)
+        on = state["button"] == name
+        pygame.draw.circle(panel, FACE[name], c, r, 0 if on else max(1, int(2 * k)))
+    label = font.render("%5.1f / %.1f s" % (t, duration), True, LIT)
+    panel.blit(label, ((W - label.get_width()) // 2, int(6 * k)))
+    screen.blit(panel, (int(16 * k), screen.get_height() - H - int(16 * k)))
+
+
+# ---------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------
-def main():
-    video = sys.argv[1] if len(sys.argv) > 1 else VIDEO
-    sequence = sys.argv[2] if len(sys.argv) > 2 else SEQUENCE
-    port = sys.argv[3] if len(sys.argv) > 3 else PORT
+def pick_recording():
+    """File dialog for a video, starting in enregistrements/ if present."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    start = os.path.join(HERE, "enregistrements")
+    path = filedialog.askopenfilename(
+        title="Prévisualiser un enregistrement",
+        initialdir=start if os.path.isdir(start) else HERE,
+        filetypes=[("vidéo", "*.mp4 *.mkv *.webm *.mov *.avi"), ("tout", "*.*")])
+    root.destroy()
+    return path or None
 
+
+def main():
+    ap = argparse.ArgumentParser(description="Play a video with its controller sequence.")
+    ap.add_argument("video", nargs="?", help="video file (default: VIDEO in the settings)")
+    ap.add_argument("sequence", nargs="?",
+                    help="sequence JSON (default: the video's name with .json)")
+    ap.add_argument("port", nargs="?", help="serial port of the rig (default %s)" % PORT)
+    ap.add_argument("--preview", action="store_true",
+                    help="window, controller overlay, loop, rig optional")
+    ap.add_argument("--window", action="store_true", help="a window instead of full screen")
+    ap.add_argument("--loop", action="store_true", help="restart until stopped")
+    a = ap.parse_args()
+
+    video = a.video
+    if video is None:
+        default = os.path.join(HERE, VIDEO)
+        video = (pick_recording() if a.preview or not os.path.exists(default)
+                 else default)
+        if not video:
+            return
+    sequence = a.sequence or os.path.splitext(video)[0] + ".json"
+    if a.sequence is None and a.video is None and not a.preview \
+            and video == os.path.join(HERE, VIDEO):
+        sequence = os.path.join(HERE, SEQUENCE)
     for f in (video, sequence):
         if not os.path.exists(f):
             sys.exit("file not found: %s" % f)
 
+    fullscreen = FULLSCREEN and not (a.preview or a.window)
+    loop = LOOP or a.loop or a.preview
+    overlay = a.preview
+
     try:
         import pygame
     except ImportError:
-        sys.exit("pygame is required:  pip install pygame")
+        sys.exit("pygame is required:  pip install pygame-ce")
 
+    ffmpeg = find_ffmpeg()
     frames = load_sequence(sequence)
-    link = Link(port)
+    duration = frames[-1][0] if frames else 0.0
+    # The rig is optional in preview, unless a port is named explicitly.
+    link = open_link(a.port or PORT, required=not a.preview or bool(a.port))
 
     pygame.init()
-    pygame.mouse.set_visible(False)
+    pygame.mouse.set_visible(not fullscreen)
     # (0, 0) asks for the current desktop resolution. No SCALED flag:
     # ffmpeg already delivers frames at exactly this size, so there is
     # nothing for pygame to rescale — and SCALED rejects a zero size.
-    screen = pygame.display.set_mode((0, 0) if FULLSCREEN else (1280, 720),
-                                     pygame.FULLSCREEN if FULLSCREEN else 0)
-    pygame.display.set_caption("ghost-player")
+    screen = pygame.display.set_mode((0, 0) if fullscreen else PREVIEW_SIZE,
+                                     pygame.FULLSCREEN if fullscreen else 0)
+    pygame.display.set_caption("ghost-player — %s" % os.path.basename(video))
     width, height = screen.get_size()
+    font = pygame.font.Font(None, max(16, int(26 * height / 720)))
 
     # Black holding screen: extracting the audio takes a moment on a
     # long film, and a customer should never see a desktop behind it.
     screen.fill((0, 0, 0))
     pygame.display.flip()
 
-    _, _, src_fps, has_audio = probe(video)
+    _, _, src_fps, has_audio = probe(ffmpeg, video)
     # One rate is used for both the decode filter and the presentation
     # schedule below, so the two can never disagree about when a given
     # frame is due.
     fps = min(src_fps, MAX_FPS) if MAX_FPS else src_fps
-    audio = extract_audio(video) if has_audio else None
+    audio = extract_audio(ffmpeg, video) if has_audio else None
     if audio:
         pygame.mixer.init(frequency=44100)
         pygame.mixer.music.load(audio)
+    print("playing%s — ESC, Q or Ctrl+C to stop%s"
+          % (" in a loop" if loop else "", ", O for the overlay" if a.preview else ""))
 
     stop = threading.Event()
     frame_bytes = width * height * 3
@@ -274,7 +422,7 @@ def main():
 
     try:
         while True:
-            proc = open_video(video, width, height, fps)
+            proc = open_video(ffmpeg, video, width, height, fps)
             if audio:
                 pygame.mixer.music.play()
             t0 = time.monotonic()
@@ -290,6 +438,8 @@ def main():
                 t.start()
 
             index = 0
+            shown = dict(NEUTRAL)             # overlay state, rebuilt each pass
+            next_delta = 0
             while not stop.is_set():
                 raw = proc.stdout.read(frame_bytes)
                 if len(raw) < frame_bytes:
@@ -301,6 +451,8 @@ def main():
                             e.type == pygame.KEYDOWN and
                             e.key in (pygame.K_ESCAPE, pygame.K_q)):
                         stop.set()
+                    elif e.type == pygame.KEYDOWN and e.key == pygame.K_o:
+                        overlay = not overlay
 
                 # Present this frame at its own timestamp. If the machine
                 # has fallen more than a frame behind, skip the blit and
@@ -316,6 +468,12 @@ def main():
 
                 surf = pygame.image.frombuffer(raw, (width, height), "RGB")
                 screen.blit(surf, (0, 0))
+                if overlay:
+                    now = clock()
+                    while next_delta < len(frames) and frames[next_delta][0] <= now:
+                        shown.update(frames[next_delta][1])
+                        next_delta += 1
+                    draw_overlay(pygame, screen, shown, min(now, duration), duration, font)
                 pygame.display.flip()
 
             # Stop the decoder and let it exit before closing the pipe:
@@ -329,7 +487,7 @@ def main():
             if audio:
                 pygame.mixer.music.stop()
 
-            if stop.is_set() or not LOOP:
+            if stop.is_set() or not loop:
                 break
             stop.set()                          # retire this run's threads
             for t in threads:
@@ -349,4 +507,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl+C: main()'s finally has already put the rig at neutral.
+        pass

@@ -52,6 +52,14 @@ c'est normal. Elle est lue directement par XInput (l'interface Windows
 des manettes Xbox), sans réglage. Seul l'ESP32 de la manette robot a un
 port COM, pour `record.py` / `show.py`.
 
+**▶ Prévisualiser** ouvre le dernier enregistrement (ou en fait choisir
+un) dans une fenêtre, en boucle, avec la manette enregistrée dessinée
+par-dessus l'image (sticks, gâchettes, croix, A/B/X/Y) : on vérifie que
+les gestes tombent au bon moment. Pas besoin de la manette robot ; si
+elle est branchée, `show.py fichier.mp4 fichier.json COM3` la pilote en
+même temps. Touches : `O` cache / montre la manette, `Échap` ou `Q`
+ferme. En ligne de commande : `py show.py --preview`.
+
 **Tester la manette** affiche ce que la manette envoie, sans rien
 enregistrer. La même fenêtre marche sous Linux :
 `python3 record_game_gui.pyw`.

@@ -149,7 +149,9 @@ class App(tk.Tk):
         self.rec_btn.pack(side="left")
         self.test_btn = ttk.Button(btns, text="Tester la manette", command=self._toggle_test)
         self.test_btn.pack(side="left", padx=6)
-        ttk.Button(btns, text="Ouvrir le dossier", command=self._open_folder).pack(side="left")
+        ttk.Button(btns, text="▶ Prévisualiser", command=self._preview).pack(side="left")
+        ttk.Button(btns, text="Ouvrir le dossier", command=self._open_folder).pack(side="left",
+                                                                            padx=6)
 
         self.status = ttk.Label(self, text="Prêt. Branchez la manette, puis Enregistrer.",
                                 font=("TkDefaultFont", 11, "bold"))
@@ -256,6 +258,16 @@ class App(tk.Tk):
         self.test_btn.config(text="Arrêter le test")
         self.rec_btn.state(["disabled"])
         self.status.config(text="Bougez les sticks et appuyez sur les boutons…")
+
+    def _preview(self):
+        """Open show.py in preview: the last recording, or one to pick."""
+        args = [os.path.join(HERE, "show.py"), "--preview"]
+        if self.last_video and self.last_video.endswith(".mp4") \
+                and os.path.exists(self.last_video):
+            args.insert(1, self.last_video)
+        # Its own process: closing the preview never touches a recording.
+        subprocess.Popen([python_exe()] + args, cwd=HERE,
+                         creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
 
     def _open_folder(self):
         os.makedirs(OUT_DIR, exist_ok=True)

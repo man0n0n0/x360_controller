@@ -5,7 +5,7 @@ rem dans un dossier .venv a cote de ce fichier. Ensuite : ouvre la fenetre.
 setlocal
 cd /d "%~dp0"
 set VPY=.venv\Scripts\python.exe
-set CHECK=import pygame._sdl2.controller, imageio_ffmpeg
+set CHECK=import pygame._sdl2.controller, imageio_ffmpeg, serial
 
 rem Already set up and working: open the window.
 if exist "%VPY%" (
@@ -34,7 +34,7 @@ if errorlevel 1 goto failed
 rem pygame-ce, not pygame: it has ready-made packages for every recent
 rem Python (pygame stops at 3.13 and then tries to compile, which fails).
 rem --only-binary: never compile anything, fail clearly instead.
-"%VPY%" -m pip install --disable-pip-version-check -q --only-binary=:all: pygame-ce imageio-ffmpeg
+"%VPY%" -m pip install --disable-pip-version-check -q --only-binary=:all: pygame-ce imageio-ffmpeg pyserial
 if errorlevel 1 goto failed
 "%VPY%" -c "%CHECK%"
 if errorlevel 1 goto failed
