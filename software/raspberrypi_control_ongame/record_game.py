@@ -91,8 +91,17 @@ FFMPEG = find_ffmpeg()
 
 # No window: the game keeps the screen and the focus. Background events
 # must be allowed explicitly, or SDL drops pad input when unfocused.
-os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+if WINDOWS:
+    # SDL reads Xbox pads on Windows through Raw Input by default, whose
+    # messages are only pumped by the real Windows video driver: under the
+    # "dummy" driver the pad is listed but never sends a single event. So
+    # keep the Windows driver (no window is opened anyway, only set_mode
+    # would), and read Xbox pads through XInput, which is polled and works
+    # in the background.
+    os.environ.setdefault("SDL_JOYSTICK_RAWINPUT", "0")
+else:
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 # A redirected Windows console may not encode "●" or "…".
