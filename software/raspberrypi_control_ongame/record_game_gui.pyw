@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Window for record_game.py: record a game without a terminal.
+
+Double-click Enregistrer_une_partie.bat on Windows (it installs what is
+needed and opens this window), or run `python3 record_game_gui.pyw`.
+
+The window only collects the choices and runs record_game.py as a child
+process, showing its output. A recording is ended through the child's
+stdin ("q"), since Ctrl+C cannot be sent to a child process on Windows;
+the recorder then finalises the video and writes the JSON itself.
+Recordings go to the enregistrements/ folder next to this file.
+"""
+
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.join(HERE, "enregistrements")
+SCRIPT = os.path.join(HERE, "record_game.py")
+WINDOWS = os.name == "nt"
+
+sys.path.insert(0, HERE)
+import record_game  # noqa: E402  (sources and devices, same code as the CLI)
+
+
+def python_exe():
+    """The console interpreter: under pythonw.exe a child would get no
+    usable stdout, so its python.exe sibling runs the recorder (with no
+    console window, see CREATE_NO_WINDOW below)."""
+    exe = sys.executable
+    if WINDOWS and os.path.basename(exe).lower() == "pythonw.exe":
+        console = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(console):
+            return console
+    return exe
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Enregistrer une partie")
+        self.resizable(False, False)
+        self.proc = None
+        self.lines = queue.Queue()
+        self.mode = None              # "rec" or "test" while a child runs
+        self.last_video = None
+
+        pad = dict(padx=8, pady=4)
+        form = ttk.Frame(self)
+        form.pack(fill="x", **pad)
+
+        ttk.Label(form, text="Nom").grid(row=0, column=0, sticky="w")
+        self.name = tk.StringVar(value=self._new_name())
+        ttk.Entry(form, textvariable=self.name, width=34).grid(row=0, column=1, sticky="we")
+
+        ttk.Label(form, text="Image").grid(row=1, column=0, sticky="w")
+        self.video_opts = record_game.video_sources()
+        self.video = ttk.Combobox(form, state="readonly", width=32,
+                                  values=[label for _, label in self.video_opts])
+        self.video.current(0)
+        self.video.grid(row=1, column=1, sticky="we")
+
+        ttk.Label(form, text="Son").grid(row=2, column=0, sticky="w")
+        self.audio_opts = record_game.audio_sources()
+        self.audio = ttk.Combobox(form, state="readonly", width=32,
+                                  values=[label for _, label in self.audio_opts])
+        self.audio.current(0)
+        self.audio.grid(row=2, column=1, sticky="we")
+
+        self.back_stop = tk.BooleanVar(value=True)
+        ttk.Checkbutton(form, text="Arrêter avec le bouton Back de la manette",
+                        variable=self.back_stop).grid(row=3, column=1, sticky="w")
+
+        btns = ttk.Frame(self)
+        btns.pack(fill="x", **pad)
+        self.rec_btn = ttk.Button(btns, text="● Enregistrer", command=self._toggle_rec)
+        self.rec_btn.pack(side="left")
+        self.test_btn = ttk.Button(btns, text="Tester la manette", command=self._toggle_test)
+        self.test_btn.pack(side="left", padx=6)
+        ttk.Button(btns, text="Ouvrir le dossier", command=self._open_folder).pack(side="left")
+
+        self.status = ttk.Label(self, text="Prêt. Branchez la manette, puis Enregistrer.",
+                                font=("TkDefaultFont", 11, "bold"))
+        self.status.pack(fill="x", **pad)
+
+        self.log = tk.Text(self, height=12, width=72, state="disabled")
+        self.log.pack(fill="both", **pad)
+
+        self.protocol("WM_DELETE_WINDOW", self._quit)
+        self.after(100, self._poll)
+
+    # -- child process --------------------------------------------------
+    def _new_name(self):
+        return time.strftime("partie_%Y%m%d_%H%M%S")
+
+    def _start(self, args, mode):
+        flags = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
+        self.proc = subprocess.Popen(
+            [python_exe(), "-u", SCRIPT, "--stdin-stop"] + args,
+            cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, creationflags=flags,
+            # A pipe would otherwise get the Windows ANSI code page,
+            # which cannot carry the "●" the status line is spotted by.
+            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        self.mode = mode
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+
+    def _reader(self, proc):
+        # The recorder rewrites its status line with "\r": split on both.
+        buf = b""
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                cut = min((i for i in (buf.find(b"\n"), buf.find(b"\r")) if i >= 0), default=-1)
+                if cut < 0:
+                    break
+                line, buf = buf[:cut], buf[cut + 1:]
+                if line.strip():
+                    self.lines.put(line.decode("utf-8", "replace"))
+            # The counter line only ends when the next one starts: show it now.
+            if "● rec".encode() in buf:
+                self.lines.put(buf.decode("utf-8", "replace"))
+        if buf.strip():
+            self.lines.put(buf.decode("utf-8", "replace"))
+        proc.wait()
+        self.lines.put(None)          # child finished
+
+    def _stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(b"q\n")
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+            self.status.config(text="Arrêt… finalisation de la vidéo")
+
+    # -- buttons --------------------------------------------------------
+    def _toggle_rec(self):
+        if self.mode == "rec":
+            self._stop()
+            return
+        if self.mode:
+            return
+        name = self.name.get().strip() or self._new_name()
+        os.makedirs(OUT_DIR, exist_ok=True)
+        path = os.path.join(OUT_DIR, name)
+        if os.path.exists(path + ".json") and not messagebox.askyesno(
+                "Enregistrer", "%s existe déjà. Le remplacer ?" % name):
+            return
+        source = self.video_opts[self.video.current()][0]
+        audio = self.audio_opts[self.audio.current()][0]
+        args = [path, "--source", source]
+        if audio:
+            args += ["--audio", audio]
+        if self.back_stop.get():
+            args += ["--stop-button", "back"]
+        self.last_video = path + ".mp4" if source != "none" else path + ".json"
+        self._clear_log()
+        self._start(args, "rec")
+        self.rec_btn.config(text="■ Arrêter")
+        self.test_btn.state(["disabled"])
+        self.status.config(text="● Enregistrement…")
+
+    def _toggle_test(self):
+        if self.mode == "test":
+            self._stop()
+            return
+        if self.mode:
+            return
+        self._clear_log()
+        self._start(["--test"], "test")
+        self.test_btn.config(text="Arrêter le test")
+        self.rec_btn.state(["disabled"])
+        self.status.config(text="Bougez les sticks et appuyez sur les boutons…")
+
+    def _open_folder(self):
+        os.makedirs(OUT_DIR, exist_ok=True)
+        if WINDOWS:
+            os.startfile(OUT_DIR)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", OUT_DIR])
+
+    # -- display --------------------------------------------------------
+    def _poll(self):
+        try:
+            while True:
+                line = self.lines.get_nowait()
+                if line is None:
+                    self._finished()
+                elif "● rec" in line:
+                    self.status.config(text=line.strip())   # live counter
+                else:
+                    self._append(line)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _finished(self):
+        ok = self.proc.returncode == 0
+        mode, self.mode, self.proc = self.mode, None, None
+        self.rec_btn.config(text="● Enregistrer")
+        self.test_btn.config(text="Tester la manette")
+        self.rec_btn.state(["!disabled"])
+        self.test_btn.state(["!disabled"])
+        if mode == "rec":
+            if ok:
+                self.status.config(text="Terminé : %s" % os.path.basename(self.last_video))
+                self._append("→ dans record.py : load %s" % self.last_video)
+            else:
+                self.status.config(text="Erreur : voir le détail ci-dessous")
+            self.name.set(self._new_name())
+        else:
+            self.status.config(text="Prêt.")
+
+    def _append(self, line):
+        self.log.config(state="normal")
+        self.log.insert("end", line + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def _clear_log(self):
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.config(state="disabled")
+
+    def _quit(self):
+        if self.mode == "rec" and not messagebox.askyesno(
+                "Quitter", "Un enregistrement est en cours. L'arrêter et quitter ?"):
+            return
+        if self.proc:
+            self._stop()
+            try:
+                self.proc.wait(timeout=20)   # let the video be finalised
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()

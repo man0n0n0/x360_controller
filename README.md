@@ -270,7 +270,7 @@ ser.write(b'{"button": "A"}\n')               # un objet JSON par ligne, termin�
 
 On joue une vraie partie avec une manette USB branchée sur le Pi :
 `record_game.py` filme l'écran (bureau X11/Wayland ou carte d'acquisition
-HDMI ; fonctionne aussi sous Windows) et enregistre les gestes dans un `.json` du même nom, calé sur la
+HDMI ; sous Windows, double-cliquer sur `Enregistrer_une_partie.bat`) et enregistre les gestes dans un `.json` du même nom, calé sur la
 première image de la vidéo. On ouvre ensuite la vidéo dans `record.py`
 pour la rejouer sur la manette robot. Dépendances : `pygame`, `ffmpeg`.
 Détails dans [`software/raspberrypi_control_ongame/README.md`](software/raspberrypi_control_ongame/README.md).

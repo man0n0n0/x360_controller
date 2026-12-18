@@ -20,27 +20,38 @@ python3 ../raspberrypi_control_ui/record.py /dev/ttyACM0    # puis load partie1.
 python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 ```
 
-## Sous Windows
+## Sous Windows : double-clic
 
-Le même script tourne sous Windows :
+1. Brancher la manette USB.
+2. Double-cliquer sur **`Enregistrer_une_partie.bat`**.
+   - La première fois, il installe tout seul ce qu'il faut (Python si
+     besoin via `winget`, puis pygame et ffmpeg dans un dossier `.venv` à
+     côté) : environ une minute, une connexion internet est nécessaire.
+     Si Python vient d'être installé, il demande de double-cliquer une
+     deuxième fois.
+   - Les fois suivantes, la fenêtre s'ouvre directement.
+3. Dans la fenêtre : choisir l'image (écran ou carte d'acquisition) et
+   le son, puis **● Enregistrer**. Lancer le jeu et jouer.
+4. **■ Arrêter**, ou le bouton **Back** de la manette. La vidéo et le
+   `.json` sont dans le dossier `enregistrements/` (bouton *Ouvrir le
+   dossier*).
 
-```bat
-pip install pygame
-winget install ffmpeg
-cd software\raspberrypi_control_ongame
-py record_game.py --list
-py record_game.py partie1
-py ..\raspberrypi_control_ui\record.py COM3
-py ..\raspberrypi_control_ui\show.py partie1.mp4 partie1.json COM3
-```
+**Tester la manette** affiche ce que la manette envoie, sans rien
+enregistrer. La même fenêtre marche sous Linux :
+`python3 record_game_gui.pyw`.
 
-Par défaut, tout l'écran est enregistré (`--source desktop`, via `gdigrab`).
-Une carte d'acquisition ou un micro se choisit par le nom que donne
-`--list` : `--source "dshow:USB Video"`, `--audio "dshow:Line In (USB Audio)"`.
-Le port de la manette robot (`COM3`, `COM4`…) est indiqué dans le
-Gestionnaire de périphériques. Sur un écran avec mise à l'échelle (125 %,
-150 %), `gdigrab` peut ne filmer qu'une partie de l'écran : passer la
-mise à l'échelle à 100 % pendant l'enregistrement.
+Pour rejouer sur la manette robot depuis Windows, `record.py` / `show.py`
+demandent en plus `pip install pyserial` et ffmpeg complet (`winget install
+ffmpeg`, pour `ffprobe` et `ffplay`) ; le port est `COM3`, `COM4`… (voir le
+Gestionnaire de périphériques).
+
+Sur un écran avec mise à l'échelle (125 %, 150 %), la capture d'écran
+Windows peut ne filmer qu'une partie de l'écran : passer la mise à
+l'échelle à 100 % pendant l'enregistrement.
+
+En ligne de commande, le script s'utilise comme sous Linux
+(`py record_game.py --list`, `--source "dshow:USB Video"`,
+`--audio "dshow:Line In (USB Audio)"`).
 
 ## Sources vidéo
 

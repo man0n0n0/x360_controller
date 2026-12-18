@@ -18,8 +18,10 @@ the installation through show.py.
     python3 record_game.py --test             # print what the pad sends
     python3 record_game.py --list             # list controllers / sources
 
-Requires pygame (`pip install pygame`) and ffmpeg on the PATH
-(wf-recorder instead for a Wayland desktop). Runs on Linux (Raspberry
+Requires pygame (`pip install pygame`) and ffmpeg, either on the PATH or
+from `pip install imageio-ffmpeg` (wf-recorder instead for a Wayland
+desktop). On Windows, double-click Enregistrer_une_partie.bat instead:
+it installs all of this and opens record_game_gui.pyw. Runs on Linux (Raspberry
 Pi included) and Windows: the screen is grabbed with x11grab, wf-recorder
 or gdigrab, a capture card through V4L2 or DirectShow.
 
@@ -69,6 +71,22 @@ import tempfile
 import time
 
 WINDOWS = os.name == "nt"
+
+
+def find_ffmpeg():
+    """ffmpeg from the PATH, else the one bundled by pip's imageio-ffmpeg
+    (how the Windows launcher provides it: nothing to install by hand)."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+FFMPEG = find_ffmpeg()
 
 # No window: the game keeps the screen and the focus. Background events
 # must be allowed explicitly, or SDL drops pad input when unfocused.
@@ -331,14 +349,16 @@ class Screen:
             enc += ["-preset", a.preset, "-crf", str(a.crf)]
         if a.audio:
             enc += ["-c:a", "aac", "-b:a", "128k"]
-        return (["ffmpeg", "-hide_banner", "-nostats", "-y", "-thread_queue_size", "512"]
+        return ([FFMPEG or "ffmpeg", "-hide_banner", "-nostats", "-y",
+                 "-thread_queue_size", "512"]
                 + src + (["-thread_queue_size", "512"] + audio if audio else [])
                 + vf + enc + ["-movflags", "+faststart", self.path])
 
     def start(self):
         cmd = self._command()
-        if not shutil.which(cmd[0]):
-            raise RuntimeError("%s not found on the PATH" % cmd[0])
+        if not (shutil.which(cmd[0]) or os.path.isfile(cmd[0])):
+            raise RuntimeError("%s not found: install it, or pip install imageio-ffmpeg"
+                               % os.path.basename(cmd[0]))
         self.launch_wall, self.launch_mono = time.time(), time.monotonic()
         # Own session / process group: Ctrl+C reaches only this script,
         # which then stops the recorder cleanly so the file is finalised.
@@ -387,13 +407,22 @@ class Screen:
         return self.launch_mono, "launch time (approximate, use --offset)"
 
     def duration(self):
-        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                              "-of", "csv=p=0", self.path],
-                             capture_output=True, text=True).stdout.strip()
-        try:
-            return float(out)
-        except ValueError:
+        if shutil.which("ffprobe"):
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                  "-of", "csv=p=0", self.path],
+                                 capture_output=True, text=True).stdout.strip()
+            try:
+                return float(out)
+            except ValueError:
+                return None
+        # No ffprobe (imageio-ffmpeg ships ffmpeg alone): read ffmpeg's banner.
+        out = subprocess.run([FFMPEG or "ffmpeg", "-hide_banner", "-i", self.path],
+                             capture_output=True, text=True, errors="replace").stderr
+        m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out)
+        if not m:
             return None
+        h, mn, sec = m.groups()
+        return int(h) * 3600 + int(mn) * 60 + float(sec)
 
     def _log_tail(self, n=15):
         self.log.flush()
@@ -451,12 +480,51 @@ def save(path, frames, video):
 # ---------------------------------------------------------------------
 def dshow_devices():
     """[(kind, name)] of the DirectShow devices ffmpeg sees (Windows)."""
-    if not shutil.which("ffmpeg"):
+    if not FFMPEG:
         return []
-    out = subprocess.run(["ffmpeg", "-hide_banner", "-list_devices", "true",
+    out = subprocess.run([FFMPEG, "-hide_banner", "-list_devices", "true",
                           "-f", "dshow", "-i", "dummy"],
                          capture_output=True, text=True, errors="replace").stderr
     return [(kind, name) for name, kind in re.findall(r'"([^"]+)" \((video|audio)\)', out)]
+
+
+def video_sources():
+    """[(value for --source, label)] available on this machine."""
+    out = []
+    if WINDOWS:
+        out.append(("desktop", "screen"))
+        out += [("dshow:" + n, n) for k, n in dshow_devices() if k == "video"]
+    else:
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wf-recorder"):
+            out.append(("wayland", "screen (Wayland)"))
+        if os.environ.get("DISPLAY"):
+            out.append(("x11", "screen (X11)"))
+        out += [("/dev/" + d, "/dev/" + d) for d in sorted(os.listdir("/dev"))
+                if d.startswith("video")]
+    return out + [("none", "no video")]
+
+
+def audio_sources():
+    """[(value for --audio, label)]; the first one means no sound."""
+    out = [("", "no sound")]
+    if WINDOWS:
+        out += [("dshow:" + n, n) for k, n in dshow_devices() if k == "audio"]
+    else:
+        out.append(("pulse:default", "default (PulseAudio)"))
+    return out
+
+
+def stop_on_stdin(stopping):
+    """Stop when "q" or end of file arrives on stdin: how the GUI, which
+    cannot send Ctrl+C to a child on Windows, ends a recording."""
+    import threading
+
+    def watch():
+        for line in sys.stdin:
+            if line.strip() == "q":
+                break
+        stopping["flag"] = True
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def list_all():
@@ -513,6 +581,8 @@ def main():
                     help="stop the recording from the pad with this button")
     ap.add_argument("--test", action="store_true", help="print the deltas, record nothing")
     ap.add_argument("--list", action="store_true", help="list controllers and sources")
+    ap.add_argument("--stdin-stop", action="store_true",
+                    help="also stop when a line \"q\" (or end of file) arrives on stdin")
     a = ap.parse_args()
 
     if a.list:
@@ -525,6 +595,9 @@ def main():
         print("waiting for a controller…", file=sys.stderr)
     state = PadState(a.deadzone)
     stop_button = STOP_BUTTONS.get(a.stop_button)
+    stopping = {"flag": False}
+    if a.stdin_stop:
+        stop_on_stdin(stopping)
 
     if a.test:
         t0 = time.monotonic()
@@ -533,7 +606,7 @@ def main():
             if delta:
                 print("%7.3f  %s" % (t - t0, json.dumps(delta)), flush=True)
         try:
-            read_pad(pads, state, show, lambda: False, stop_button)
+            read_pad(pads, state, show, lambda: stopping["flag"], stop_button)
         except KeyboardInterrupt:
             pass
         return
@@ -550,7 +623,6 @@ def main():
     screen = None if source == "none" else Screen(source, name + ".mp4", a)
 
     events = []
-    stopping = {"flag": False}
     signal.signal(signal.SIGINT, lambda *_: stopping.update(flag=True))
     signal.signal(signal.SIGTERM, lambda *_: stopping.update(flag=True))
 
