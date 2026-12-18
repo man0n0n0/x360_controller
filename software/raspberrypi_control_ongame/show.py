@@ -15,7 +15,9 @@ replays the controller movements on the rig over USB. Two uses:
     python3 show.py film.mp4 sequence.json /dev/ttyACM0   # installation, full screen
     py show.py film.mp4 sequence.json COM3            # Windows
 
-Keys: ESC or Q (or Ctrl+C) stop, O shows / hides the controller overlay.
+Keys: F full screen on / off, D hides / shows the controller drawn on
+screen, ESC leaves full screen in preview (else stops), Q or Ctrl+C stop.
+--fullscreen starts the preview full screen.
 
 Sequence files are the ones written by record_game.py and record.py,
 same format, no conversion step.
@@ -204,7 +206,7 @@ def probe(ffmpeg, path):
     return w, h, fps, has_audio
 
 
-def open_video(ffmpeg, path, width, height, fps):
+def open_video(ffmpeg, path, width, height, fps, start=0.0):
     """Start ffmpeg decoding to raw RGB frames on stdout.
 
     The picture is scaled to the screen and letterboxed by ffmpeg, so
@@ -214,7 +216,11 @@ def open_video(ffmpeg, path, width, height, fps):
     `fps` is the rate frames actually leave ffmpeg at, already capped by
     MAX_FPS. The fps filter does the dropping inside ffmpeg, which is
     far cheaper than shipping frames down the pipe for Python to discard.
+
+    `start` seeks first: used to carry on at the same instant after the
+    window changes size (full screen on / off).
     """
+    seek = ["-ss", "%.3f" % start] if start > 0 else []
     scale = ("scale=%d:%d:force_original_aspect_ratio=decrease,"
              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%.6f"
              % (width, height, width, height, fps))
@@ -223,9 +229,19 @@ def open_video(ffmpeg, path, width, height, fps):
     # complaints would print over the customer's console every time. A
     # genuinely unplayable file is caught by probe() before we get here.
     return subprocess.Popen(
-        [ffmpeg, "-v", "error", "-i", path, "-vf", scale,
+        [ffmpeg, "-v", "error"] + seek + ["-i", path, "-vf", scale,
          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 8, **NO_WINDOW)
+
+
+def close_video(proc):
+    """Stop the decoder at once, then close its pipe. Killed, not asked
+    to quit: ffmpeg blocked writing into a full pipe nobody reads any
+    more cannot act on a polite SIGTERM, and every full screen toggle
+    then waited out the whole timeout. A decoder has nothing to save."""
+    proc.kill()
+    proc.wait()
+    proc.stdout.close()
 
 
 def extract_audio(ffmpeg, path):
@@ -366,6 +382,8 @@ def main():
     ap.add_argument("--preview", action="store_true",
                     help="window, controller overlay, loop, rig optional")
     ap.add_argument("--window", action="store_true", help="a window instead of full screen")
+    ap.add_argument("--fullscreen", action="store_true",
+                    help="start the preview full screen (F toggles it at any time)")
     ap.add_argument("--loop", action="store_true", help="restart until stopped")
     ap.add_argument("--port", dest="port_opt", metavar="PORT",
                     help="serial port of the rig, e.g. COM5 (same as the 3rd argument); "
@@ -387,7 +405,7 @@ def main():
         if not os.path.exists(f):
             sys.exit("file not found: %s" % f)
 
-    fullscreen = FULLSCREEN and not (a.preview or a.window)
+    fullscreen = a.fullscreen or (FULLSCREEN and not (a.preview or a.window))
     loop = LOOP or a.loop or a.preview
     overlay = a.preview
 
@@ -408,15 +426,20 @@ def main():
         link, rig_text, rig_ok = open_link(port or PORT, required=True)
 
     pygame.init()
-    pygame.mouse.set_visible(not fullscreen)
-    # (0, 0) asks for the current desktop resolution. No SCALED flag:
-    # ffmpeg already delivers frames at exactly this size, so there is
-    # nothing for pygame to rescale — and SCALED rejects a zero size.
-    screen = pygame.display.set_mode((0, 0) if fullscreen else PREVIEW_SIZE,
-                                     pygame.FULLSCREEN if fullscreen else 0)
     pygame.display.set_caption("ghost-player — %s" % os.path.basename(video))
+
+    def set_screen(full):
+        """(screen, font) for full screen or the preview window."""
+        pygame.mouse.set_visible(not full)
+        # (0, 0) asks for the current desktop resolution. No SCALED flag:
+        # ffmpeg already delivers frames at exactly this size, so there
+        # is nothing for pygame to rescale — and SCALED rejects a zero size.
+        scr = pygame.display.set_mode((0, 0) if full else PREVIEW_SIZE,
+                                      pygame.FULLSCREEN if full else 0)
+        return scr, pygame.font.Font(None, max(16, int(26 * scr.get_height() / 720)))
+
+    screen, font = set_screen(fullscreen)
     width, height = screen.get_size()
-    font = pygame.font.Font(None, max(16, int(26 * height / 720)))
 
     # Black holding screen: extracting the audio takes a moment on a
     # long film, and a customer should never see a desktop behind it.
@@ -432,8 +455,8 @@ def main():
     if audio:
         pygame.mixer.init(frequency=44100)
         pygame.mixer.music.load(audio)
-    print("playing%s — ESC, Q or Ctrl+C to stop%s"
-          % (" in a loop" if loop else "", ", O for the overlay" if a.preview else ""))
+    print("playing%s — Q or Ctrl+C to stop, F full screen, D controller on screen"
+          % (" in a loop" if loop else ""))
 
     stop = threading.Event()
     frame_bytes = width * height * 3
@@ -457,6 +480,7 @@ def main():
                 t.start()
 
             index = 0
+            start_at = 0.0                    # where the current decoder started
             shown = dict(NEUTRAL)             # overlay state, rebuilt each pass
             next_delta = 0
             while not stop.is_set():
@@ -465,20 +489,43 @@ def main():
                     break                       # end of file
                 index += 1
 
+                toggle = False
                 for e in pygame.event.get():
-                    if e.type == pygame.QUIT or (
-                            e.type == pygame.KEYDOWN and
-                            e.key in (pygame.K_ESCAPE, pygame.K_q)):
+                    if e.type == pygame.QUIT:
                         stop.set()
-                    elif e.type == pygame.KEYDOWN and e.key == pygame.K_o:
+                    elif e.type != pygame.KEYDOWN:
+                        continue
+                    elif e.key == pygame.K_ESCAPE and fullscreen and a.preview:
+                        toggle = True           # ESC leaves full screen first
+                    elif e.key in (pygame.K_ESCAPE, pygame.K_q):
+                        stop.set()
+                    elif e.key == pygame.K_f:
+                        toggle = True
+                    elif e.key in (pygame.K_d, pygame.K_o):
                         overlay = not overlay
+                if stop.is_set():
+                    break
+
+                if toggle:
+                    # New size: restart the decoder at this very instant,
+                    # scaled for it. The sequence and the sound run on,
+                    # untouched, on the same clock.
+                    fullscreen = not fullscreen
+                    screen, font = set_screen(fullscreen)
+                    width, height = screen.get_size()
+                    frame_bytes = width * height * 3
+                    close_video(proc)
+                    start_at = clock()
+                    proc = open_video(ffmpeg, video, width, height, fps, start_at)
+                    index = 0
+                    continue
 
                 # Present this frame at its own timestamp. If the machine
                 # has fallen more than a frame behind, skip the blit and
                 # move on: dropping a frame is invisible, while showing
                 # every frame late would let the picture drift out of
                 # sync with the controller for good.
-                due = index / fps
+                due = start_at + index / fps
                 late = clock() - due
                 if late > 1.0 / fps:
                     continue
@@ -496,14 +543,7 @@ def main():
                                  font, (rig_text, rig_ok))
                 pygame.display.flip()
 
-            # Stop the decoder and let it exit before closing the pipe:
-            # closing first leaves ffmpeg writing into a dead pipe.
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            proc.stdout.close()
+            close_video(proc)
             if audio:
                 pygame.mixer.music.stop()
 

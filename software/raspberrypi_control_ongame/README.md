@@ -64,8 +64,20 @@ relister après l'avoir branché). Le bas de l'aperçu indique
 « manette robot : COM5 » en vert, ou en rouge si le port ne répond pas
 (l'aperçu continue sans elle). La manette est remise au neutre à chaque
 tour de boucle et quand on ferme. En ligne de commande :
-`py show.py partie.mp4 --preview --port COM5`. Touches : `O` cache / montre la manette, `Échap` ou `Q`
-ferme. En ligne de commande : `py show.py --preview`.
+`py show.py partie.mp4 --preview --port COM5`.
+
+Touches de l'aperçu :
+
+| Touche | Effet |
+|---|---|
+| `F` | plein écran / fenêtre (la vidéo continue au même instant) |
+| `D` | cache / montre la manette dessinée à l'écran |
+| `Échap` | quitte le plein écran ; en fenêtre, ferme |
+| `Q` | ferme |
+
+La case *Aperçu en plein écran* de la fenêtre ouvre directement en plein
+écran. En ligne de commande : `py show.py --preview` (ajouter
+`--fullscreen` pour démarrer en plein écran).
 
 **Tester la manette** affiche ce que la manette envoie, sans rien
 enregistrer. La même fenêtre marche sous Linux :

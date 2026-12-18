@@ -151,6 +151,10 @@ class App(tk.Tk):
         ttk.Button(robot, text="↻", width=3, command=self._scan_ports).pack(side="left", padx=4)
         self._scan_ports()
 
+        self.preview_full = tk.BooleanVar(value=False)
+        ttk.Checkbutton(form, text="Aperçu en plein écran (touche F ; D cache la manette)",
+                        variable=self.preview_full).grid(row=6, column=1, sticky="w")
+
         btns = ttk.Frame(self)
         btns.pack(fill="x", **pad)
         self.rec_btn = ttk.Button(btns, text="● Enregistrer", command=self._toggle_rec)
@@ -292,6 +296,8 @@ class App(tk.Tk):
         port = self.port_opts[self.port.current()][0]
         if port:
             args += ["--port", port]
+        if self.preview_full.get():
+            args.append("--fullscreen")
         if self.last_video and self.last_video.endswith(".mp4") \
                 and os.path.exists(self.last_video):
             args.insert(1, self.last_video)
