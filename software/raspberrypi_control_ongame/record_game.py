@@ -12,13 +12,16 @@ the installation through show.py.
     python3 record_game.py                    # game_<date>.mp4 + .json, Ctrl+C to stop
     python3 record_game.py run1               # run1.mp4 + run1.json
     python3 record_game.py run1 --stop-button back   # stop from the pad
-    python3 record_game.py --source /dev/video0 run1 # HDMI capture card
+    python3 record_game.py --source /dev/video0 run1 # HDMI capture card (Linux)
+    py record_game.py --source "dshow:USB Video" run1 # capture card (Windows)
     python3 record_game.py --source none run1 # controller only, no video
     python3 record_game.py --test             # print what the pad sends
     python3 record_game.py --list             # list controllers / sources
 
 Requires pygame (`pip install pygame`) and ffmpeg on the PATH
-(wf-recorder instead for a Wayland desktop).
+(wf-recorder instead for a Wayland desktop). Runs on Linux (Raspberry
+Pi included) and Windows: the screen is grabbed with x11grab, wf-recorder
+or gdigrab, a capture card through V4L2 or DirectShow.
 
 DESIGN NOTES
 
@@ -40,7 +43,8 @@ captures live input:
 
 Sync with the video: ffmpeg reports the timestamp of the first captured
 frame ("start:" of input #0), on the wall clock for x11grab and on
-either clock for v4l2. Controller events are stamped on the monotonic
+either clock for v4l2; gdigrab and dshow are told to stamp on the wall
+clock (-use_wallclock_as_timestamps), their own clocks being unreliable. Controller events are stamped on the monotonic
 clock, and both clocks are sampled together at launch, so the event
 times are shifted to put t=0 exactly on the first frame of the file.
 wf-recorder gives no such timestamp: there the launch time is used, and
@@ -64,11 +68,20 @@ import sys
 import tempfile
 import time
 
+WINDOWS = os.name == "nt"
+
 # No window: the game keeps the screen and the focus. Background events
 # must be allowed explicitly, or SDL drops pad input when unfocused.
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+# A redirected Windows console may not encode "●" or "…".
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 try:
     import pygame
@@ -253,6 +266,8 @@ def read_pad(pads, state, on_delta, should_stop, stop_button=None):
 # Screen capture
 # ---------------------------------------------------------------------
 def default_source():
+    if WINDOWS:
+        return "desktop"
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wf-recorder"):
         return "wayland"
     if os.environ.get("DISPLAY"):
@@ -283,6 +298,20 @@ class Screen:
             if a.size:
                 src += ["-video_size", a.size]
             src += ["-i", os.environ.get("DISPLAY", ":0") + ".0"]
+        elif self.source == "desktop":    # Windows screen
+            src = ["-f", "gdigrab", "-use_wallclock_as_timestamps", "1",
+                   "-framerate", str(a.fps), "-draw_mouse", "0"]
+            if a.size:
+                src += ["-video_size", a.size]
+            src += ["-i", "desktop"]
+        elif self.source.startswith("dshow:"):   # Windows capture card
+            src = ["-f", "dshow", "-use_wallclock_as_timestamps", "1",
+                   "-rtbufsize", "256M", "-framerate", str(a.fps)]
+            if a.size:
+                src += ["-video_size", a.size]
+            if a.input_format:
+                src += ["-vcodec", a.input_format]
+            src += ["-i", "video=" + self.source[len("dshow:"):]]
         else:                     # a V4L2 device: HDMI capture card, webcam
             src = ["-f", "v4l2", "-framerate", str(a.fps)]
             if a.size:
@@ -294,6 +323,9 @@ class Screen:
         if a.audio:
             kind, _, dev = a.audio.partition(":")
             audio = ["-f", kind, "-i", dev or "default"]
+            if kind == "dshow":   # Windows: dshow:<microphone / line-in name>
+                audio = ["-f", "dshow", "-use_wallclock_as_timestamps", "1",
+                         "-i", "audio=" + dev]
         enc = ["-c:v", a.encoder, "-pix_fmt", "yuv420p"]
         if a.encoder == "libx264":
             enc += ["-preset", a.preset, "-crf", str(a.crf)]
@@ -308,10 +340,12 @@ class Screen:
         if not shutil.which(cmd[0]):
             raise RuntimeError("%s not found on the PATH" % cmd[0])
         self.launch_wall, self.launch_mono = time.time(), time.monotonic()
-        # Own session: Ctrl+C reaches only this script, which then stops
-        # the recorder cleanly so the file is finalised.
+        # Own session / process group: Ctrl+C reaches only this script,
+        # which then stops the recorder cleanly so the file is finalised.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
+                 else {"start_new_session": True})
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                     stderr=self.log, start_new_session=True)
+                                     stderr=self.log, **group)
         time.sleep(0.3)           # a bad option makes ffmpeg exit at once
         if self.proc.poll() is not None:
             raise RuntimeError("recorder exited:\n" + self._log_tail())
@@ -415,6 +449,16 @@ def save(path, frames, video):
 # ---------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------
+def dshow_devices():
+    """[(kind, name)] of the DirectShow devices ffmpeg sees (Windows)."""
+    if not shutil.which("ffmpeg"):
+        return []
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-list_devices", "true",
+                          "-f", "dshow", "-i", "dummy"],
+                         capture_output=True, text=True, errors="replace").stderr
+    return [(kind, name) for name, kind in re.findall(r'"([^"]+)" \((video|audio)\)', out)]
+
+
 def list_all():
     pads = Pads()
     n = pygame.joystick.get_count()
@@ -425,10 +469,15 @@ def list_all():
     if not n:
         print("  none found")
     print("sources:  default = %s" % (default_source() or "none available"))
-    print("  x11       desktop via ffmpeg x11grab" + ("" if os.environ.get("DISPLAY") else "  (no $DISPLAY)"))
-    print("  wayland   desktop via wf-recorder" + ("" if shutil.which("wf-recorder") else "  (wf-recorder not installed)"))
-    for dev in sorted(d for d in os.listdir("/dev") if d.startswith("video")):
-        print("  /dev/%s" % dev)
+    if WINDOWS:
+        print("  desktop   the screen, via ffmpeg gdigrab")
+        for kind, name in dshow_devices():
+            print('  dshow:%s   (%s%s)' % (name, kind, ", use with --audio" if kind == "audio" else ""))
+    else:
+        print("  x11       desktop via ffmpeg x11grab" + ("" if os.environ.get("DISPLAY") else "  (no $DISPLAY)"))
+        print("  wayland   desktop via wf-recorder" + ("" if shutil.which("wf-recorder") else "  (wf-recorder not installed)"))
+        for dev in sorted(d for d in os.listdir("/dev") if d.startswith("video")):
+            print("  /dev/%s" % dev)
     print("  none      controller only")
     del pads
 
@@ -438,7 +487,8 @@ def main():
                                  "into a video + sequence JSON for record.py.")
     ap.add_argument("name", nargs="?", help="output name, without extension "
                     "(default game_<date>)")
-    ap.add_argument("--source", help="x11, wayland, /dev/videoN (capture card) or none")
+    ap.add_argument("--source", help="x11, wayland, /dev/videoN (Linux); desktop, "
+                    "dshow:<device name> (Windows); none. See --list")
     ap.add_argument("--controller", type=int, help="controller index (see --list)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--size", help="capture size WxH (default: whole screen / device default)")
@@ -450,8 +500,9 @@ def main():
     ap.add_argument("--preset", default="superfast",
                     help="x264 speed preset; slower ones compress better but may drop "
                     "frames on a Pi (default superfast)")
-    ap.add_argument("--input-format", help="v4l2 input format, e.g. mjpeg")
-    ap.add_argument("--audio", help="also record sound, e.g. pulse:default or alsa:hw:1,0")
+    ap.add_argument("--input-format", help="capture card format, e.g. mjpeg")
+    ap.add_argument("--audio", help="also record sound: pulse:default, alsa:hw:1,0 (Linux), "
+                    "dshow:<device name> (Windows)")
     ap.add_argument("--encoder", default="libx264", help="e.g. h264_v4l2m2m on a Pi 4")
     ap.add_argument("--deadzone", type=float, default=DEADZONE,
                     help="stick dead zone, 0..1 (default %.2f)" % DEADZONE)
@@ -493,7 +544,8 @@ def main():
     source = a.source or default_source()
     if source is None:
         sys.exit("no screen to record: pass --source /dev/videoN, or --source none")
-    if source not in ("x11", "wayland", "none") and not os.path.exists(source):
+    if (source not in ("x11", "wayland", "desktop", "none")
+            and not source.startswith("dshow:") and not os.path.exists(source)):
         sys.exit("no such source: %s" % source)
     screen = None if source == "none" else Screen(source, name + ".mp4", a)
 
@@ -557,8 +609,9 @@ def main():
         if screen and not failed:
             print("video     %s  (%.1f s)" % (screen.path, end))
         print("sequence  %s  (%d frames)" % (json_path, len(frames)))
-        print("replay:   python3 ../raspberrypi_control_ui/record.py, then load %s"
-              % (screen.path if screen and not failed else json_path))
+        print("replay:   %s, then load %s"
+              % (os.path.join("..", "raspberrypi_control_ui", "record.py"),
+                 screen.path if screen and not failed else json_path))
 
 
 if __name__ == "__main__":

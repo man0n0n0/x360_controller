@@ -20,6 +20,28 @@ python3 ../raspberrypi_control_ui/record.py /dev/ttyACM0    # puis load partie1.
 python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 ```
 
+## Sous Windows
+
+Le même script tourne sous Windows :
+
+```bat
+pip install pygame
+winget install ffmpeg
+cd software\raspberrypi_control_ongame
+py record_game.py --list
+py record_game.py partie1
+py ..\raspberrypi_control_ui\record.py COM3
+py ..\raspberrypi_control_ui\show.py partie1.mp4 partie1.json COM3
+```
+
+Par défaut, tout l'écran est enregistré (`--source desktop`, via `gdigrab`).
+Une carte d'acquisition ou un micro se choisit par le nom que donne
+`--list` : `--source "dshow:USB Video"`, `--audio "dshow:Line In (USB Audio)"`.
+Le port de la manette robot (`COM3`, `COM4`…) est indiqué dans le
+Gestionnaire de périphériques. Sur un écran avec mise à l'échelle (125 %,
+150 %), `gdigrab` peut ne filmer qu'une partie de l'écran : passer la
+mise à l'échelle à 100 % pendant l'enregistrement.
+
 ## Sources vidéo
 
 | `--source` | Ce qui est filmé |
@@ -27,6 +49,8 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 | `x11` (défaut sous X11) | le bureau du Pi, via `ffmpeg -f x11grab` (le jeu tourne sur le Pi) |
 | `wayland` (défaut sous Wayland) | le bureau du Pi via `wf-recorder` (`sudo apt install wf-recorder`) |
 | `/dev/video0` | une carte d'acquisition HDMI (jeu sur console) ; ajouter `--input-format mjpeg` si l'image est saccadée |
+| `desktop` (défaut sous Windows) | l'écran Windows, via `ffmpeg -f gdigrab` |
+| `dshow:<nom>` | une carte d'acquisition sous Windows (nom donné par `--list`) |
 | `none` | pas de vidéo, seulement le `.json` |
 
 Qualité : par défaut la vidéo garde la pleine résolution de l'écran, en
@@ -69,7 +93,7 @@ Avec `wf-recorder` (Wayland), cet horodatage n'existe pas : le décalage
 restant (de l'ordre de 0,1 à 0,3 s) se corrige avec `--offset 0.2`
 (positif = gestes plus tard).
 
-## Permissions
+## Permissions (Linux)
 
 Si `--list` ne trouve aucune manette, ajouter l'utilisateur au groupe
 `input` (`sudo usermod -aG input $USER`, puis se reconnecter).

@@ -9,6 +9,7 @@ ends.
     python3 show.py                                   # uses the settings below
     python3 show.py film.mp4 sequence.json            # or name them
     python3 show.py film.mp4 sequence.json /dev/ttyACM0
+    py show.py film.mp4 sequence.json COM3            # Windows
 
 Video and sequence loop together until ESC, Q or Ctrl+C.
 
@@ -58,7 +59,8 @@ import time
 # ---------------------------------------------------------------------
 VIDEO = "gameplay1.webm"        # video file to play
 SEQUENCE = "gameplay1.json"     # sequence recorded with record.py
-PORT = "/dev/ttyACM0"       # USB serial port of the controller
+# USB serial port of the controller; on Windows, see Device Manager.
+PORT = "COM3" if os.name == "nt" else "/dev/ttyACM0"
 
 FULLSCREEN = True           # False gives a window, useful while setting up
 LOOP = True                 # restart video and sequence together until stopped
