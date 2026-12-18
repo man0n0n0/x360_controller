@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Game recorder — capture a real play session for the ghost-player rig.
+
+Someone plays a game with an ordinary USB controller plugged into the
+host; this script records the screen to a video and every controller
+movement to a sequence JSON of the same name, in the format of
+FORMAT_JSON.md. The pair then opens as is in
+../raspberrypi_control_ui/record.py ("load" the video or the .json) and
+replays on the servo controller in sync with the picture, or plays on
+the installation through show.py.
+
+    python3 record_game.py                    # game_<date>.mp4 + .json, Ctrl+C to stop
+    python3 record_game.py run1               # run1.mp4 + run1.json
+    python3 record_game.py run1 --stop-button back   # stop from the pad
+    python3 record_game.py --source /dev/video0 run1 # HDMI capture card
+    python3 record_game.py --source none run1 # controller only, no video
+    python3 record_game.py --test             # print what the pad sends
+    python3 record_game.py --list             # list controllers / sources
+
+Requires pygame (`pip install pygame`) and ffmpeg on the PATH
+(wf-recorder instead for a Wayland desktop).
+
+DESIGN NOTES
+
+The pad is read through SDL's GameController layer (pygame._sdl2), not
+raw joystick indices: SDL ships a mapping for the Xbox 360 pad and most
+others, so "A" is the bottom face button and LEFTY is the left stick
+whatever the driver reports. A pad SDL does not know can be described
+with the SDL_GAMECONTROLLERCONFIG environment variable.
+
+What is recorded matches what the rig can play, and how record.py
+captures live input:
+  - sticks and triggers are coalesced every FLUSH_MS, deltas only;
+  - face buttons and d-pad go out the moment they change. The rig has a
+    single servo for A/B/X/Y and one for the d-pad, so each is one
+    channel: the last button pressed wins, and releasing it falls back
+    to one still held (same for d-pad directions; diagonals become the
+    most recent direction);
+  - LB/RB, sticks clicks, Back/Start/Guide have no servo and are ignored.
+
+Sync with the video: ffmpeg reports the timestamp of the first captured
+frame ("start:" of input #0), on the wall clock for x11grab and on
+either clock for v4l2. Controller events are stamped on the monotonic
+clock, and both clocks are sampled together at launch, so the event
+times are shifted to put t=0 exactly on the first frame of the file.
+wf-recorder gives no such timestamp: there the launch time is used, and
+--offset corrects what is left by hand.
+
+The sequence is cut to the video: the state the pad was in when the
+video started becomes the first frame at t=0, events after the end are
+dropped, and a closing frame at the video's duration puts every channel
+back to neutral, so a looped replay does not carry a held trigger into
+the next pass.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# No window: the game keeps the screen and the focus. Background events
+# must be allowed explicitly, or SDL drops pad input when unfocused.
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+try:
+    import pygame
+    from pygame._sdl2 import controller as sdlpad
+except ImportError:
+    sys.exit("pygame 2 is required:  pip install pygame")
+
+
+FLUSH_MS = 30            # analogue coalescing, same as record.py
+DEADZONE = 0.12          # real sticks rest slightly off centre
+TRIG_DEADZONE = 0.03
+
+CHANNELS = ("joyL", "joyR", "trigL", "trigR", "button", "arrow")
+NEUTRAL = {
+    "joyL": [0.0, 0.0], "joyR": [0.0, 0.0],
+    "trigL": 0.0, "trigR": 0.0,
+    "button": None, "arrow": None,
+}
+
+FACE = {
+    pygame.CONTROLLER_BUTTON_A: "A", pygame.CONTROLLER_BUTTON_B: "B",
+    pygame.CONTROLLER_BUTTON_X: "X", pygame.CONTROLLER_BUTTON_Y: "Y",
+}
+DPAD = {
+    pygame.CONTROLLER_BUTTON_DPAD_UP: "up", pygame.CONTROLLER_BUTTON_DPAD_DOWN: "down",
+    pygame.CONTROLLER_BUTTON_DPAD_LEFT: "left", pygame.CONTROLLER_BUTTON_DPAD_RIGHT: "right",
+}
+STOP_BUTTONS = {
+    "back": pygame.CONTROLLER_BUTTON_BACK, "start": pygame.CONTROLLER_BUTTON_START,
+    "guide": pygame.CONTROLLER_BUTTON_GUIDE,
+}
+AXES = {
+    pygame.CONTROLLER_AXIS_LEFTX: ("joyL", 0), pygame.CONTROLLER_AXIS_LEFTY: ("joyL", 1),
+    pygame.CONTROLLER_AXIS_RIGHTX: ("joyR", 0), pygame.CONTROLLER_AXIS_RIGHTY: ("joyR", 1),
+    pygame.CONTROLLER_AXIS_TRIGGERLEFT: ("trigL", None),
+    pygame.CONTROLLER_AXIS_TRIGGERRIGHT: ("trigR", None),
+}
+
+
+# ---------------------------------------------------------------------
+# Controller state -> sequence deltas
+# ---------------------------------------------------------------------
+def stick(x, y, dz):
+    """Raw [-1, 1] pair -> clamped, dead-zoned, rounded [x, y].
+
+    The dead zone is radial and rescaled, so the value leaves 0 smoothly
+    at the edge of the zone instead of jumping to dz."""
+    mag = (x * x + y * y) ** 0.5
+    if mag <= dz:
+        return [0.0, 0.0]
+    scale = min((mag - dz) / (1.0 - dz), 1.0) / mag
+    return [round(x * scale, 3), round(y * scale, 3)]
+
+
+def trigger(v, dz):
+    if v <= dz:
+        return 0.0
+    return round(min((v - dz) / (1.0 - dz), 1.0), 2)
+
+
+class PadState:
+    """Accumulates pad events and turns them into format deltas."""
+
+    def __init__(self, deadzone=DEADZONE):
+        self.dz = deadzone
+        self.raw = {"joyL": [0.0, 0.0], "joyR": [0.0, 0.0], "trigL": 0.0, "trigR": 0.0}
+        self.buttons = []         # held face buttons, oldest first
+        self.arrows = []          # held d-pad directions, oldest first
+        self.sent = dict(NEUTRAL)
+
+    def axis(self, axis, value):
+        if axis not in AXES:
+            return
+        name, i = AXES[axis]
+        v = max(-1.0, min(value / 32767.0, 1.0))
+        if i is None:
+            self.raw[name] = v
+        else:
+            self.raw[name][i] = v
+
+    def press(self, button, down):
+        """Update a face button / d-pad arm; returns the discrete delta."""
+        for table, held, key in ((FACE, self.buttons, "button"),
+                                 (DPAD, self.arrows, "arrow")):
+            if button in table:
+                name = table[button]
+                if name in held:
+                    held.remove(name)
+                if down:
+                    held.append(name)
+                return self._diff({key: held[-1] if held else None})
+        return {}
+
+    def analog(self):
+        """Delta of the sticks and triggers since the last call."""
+        return self._diff({
+            "joyL": stick(*self.raw["joyL"], self.dz),
+            "joyR": stick(*self.raw["joyR"], self.dz),
+            "trigL": trigger(self.raw["trigL"], TRIG_DEADZONE),
+            "trigR": trigger(self.raw["trigR"], TRIG_DEADZONE),
+        })
+
+    def release_all(self):
+        """Pad unplugged: everything back to rest."""
+        self.raw = {"joyL": [0.0, 0.0], "joyR": [0.0, 0.0], "trigL": 0.0, "trigR": 0.0}
+        self.buttons, self.arrows = [], []
+        return self._diff(dict(NEUTRAL))
+
+    def _diff(self, values):
+        delta = {k: v for k, v in values.items() if self.sent[k] != v}
+        self.sent.update(delta)
+        return delta
+
+
+class Pads:
+    """Opens every game controller SDL sees, including ones plugged in later."""
+
+    def __init__(self, index=None):
+        pygame.init()
+        sdlpad.init()
+        self.index = index
+        self.open = {}            # instance id -> Controller
+
+    def scan(self):
+        for i in range(pygame.joystick.get_count()):
+            self._add(i)
+
+    def _add(self, i):
+        if self.index is not None and i != self.index:
+            return
+        if not sdlpad.is_controller(i):
+            name = pygame.joystick.Joystick(i).get_name()
+            print("! %s is not a known game controller (set SDL_GAMECONTROLLERCONFIG)"
+                  % name, file=sys.stderr)
+            return
+        # Pads already present are reported again by DEVICEADDED at start.
+        jid = pygame.joystick.Joystick(i).get_instance_id()
+        if jid not in self.open:
+            self.open[jid] = sdlpad.Controller(i)
+            print("controller: %s" % sdlpad.name_forindex(i), file=sys.stderr)
+
+    def handle(self, ev):
+        """Device add / remove; returns True if a pad was removed."""
+        if ev.type == pygame.CONTROLLERDEVICEADDED:
+            self._add(ev.device_index)
+        elif ev.type == pygame.CONTROLLERDEVICEREMOVED:
+            pad = self.open.pop(ev.instance_id, None)
+            if pad:
+                print("controller unplugged", file=sys.stderr)
+                return True
+        return False
+
+
+def read_pad(pads, state, on_delta, should_stop, stop_button=None):
+    """Event loop. on_delta(t_monotonic, delta) is called for every change."""
+    next_flush = time.monotonic() + FLUSH_MS / 1000
+    while not should_stop():
+        timeout = max(0, int((next_flush - time.monotonic()) * 1000))
+        ev = pygame.event.wait(timeout) if timeout else pygame.event.poll()
+        now = time.monotonic()
+        while ev.type != pygame.NOEVENT:
+            if ev.type == pygame.CONTROLLERAXISMOTION:
+                state.axis(ev.axis, ev.value)
+            elif ev.type in (pygame.CONTROLLERBUTTONDOWN, pygame.CONTROLLERBUTTONUP):
+                if stop_button is not None and ev.button == stop_button:
+                    if ev.type == pygame.CONTROLLERBUTTONDOWN:
+                        return
+                else:
+                    on_delta(now, state.press(ev.button,
+                                              ev.type == pygame.CONTROLLERBUTTONDOWN))
+            elif ev.type == pygame.QUIT:
+                return
+            elif pads.handle(ev):
+                on_delta(now, state.release_all())
+            ev = pygame.event.poll()
+        if now >= next_flush:
+            on_delta(now, state.analog())
+            next_flush = now + FLUSH_MS / 1000
+
+
+# ---------------------------------------------------------------------
+# Screen capture
+# ---------------------------------------------------------------------
+def default_source():
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wf-recorder"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return None
+
+
+class Screen:
+    """Records the screen (or a capture card) to a file in the background."""
+
+    def __init__(self, source, path, args):
+        self.source, self.path, self.args = source, path, args
+        self.proc = None
+        self.log = tempfile.NamedTemporaryFile("w+", prefix="record_game_",
+                                               suffix=".log", delete=False)
+        self.launch_mono = self.launch_wall = None
+
+    def _command(self):
+        a = self.args
+        vf = ["-vf", "scale=%d:-2" % a.width] if a.width else []
+        if self.source == "wayland":
+            return ["wf-recorder", "-y", "-f", self.path, "-c", "libx264",
+                    "-p", "preset=ultrafast", "-r", str(a.fps)] + (
+                    ["-a"] if a.audio else [])
+        if self.source == "x11":
+            src = ["-f", "x11grab", "-framerate", str(a.fps), "-draw_mouse", "0"]
+            if a.size:
+                src += ["-video_size", a.size]
+            src += ["-i", os.environ.get("DISPLAY", ":0") + ".0"]
+        else:                     # a V4L2 device: HDMI capture card, webcam
+            src = ["-f", "v4l2", "-framerate", str(a.fps)]
+            if a.size:
+                src += ["-video_size", a.size]
+            if a.input_format:
+                src += ["-input_format", a.input_format]
+            src += ["-i", self.source]
+        audio = []
+        if a.audio:
+            kind, _, dev = a.audio.partition(":")
+            audio = ["-f", kind, "-i", dev or "default"]
+        enc = ["-c:v", a.encoder, "-pix_fmt", "yuv420p"]
+        if a.encoder == "libx264":
+            enc += ["-preset", "ultrafast", "-crf", "23"]
+        if a.audio:
+            enc += ["-c:a", "aac", "-b:a", "128k"]
+        return (["ffmpeg", "-hide_banner", "-nostats", "-y", "-thread_queue_size", "512"]
+                + src + (["-thread_queue_size", "512"] + audio if audio else [])
+                + vf + enc + ["-movflags", "+faststart", self.path])
+
+    def start(self):
+        cmd = self._command()
+        if not shutil.which(cmd[0]):
+            raise RuntimeError("%s not found on the PATH" % cmd[0])
+        self.launch_wall, self.launch_mono = time.time(), time.monotonic()
+        # Own session: Ctrl+C reaches only this script, which then stops
+        # the recorder cleanly so the file is finalised.
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=self.log, start_new_session=True)
+        time.sleep(0.3)           # a bad option makes ffmpeg exit at once
+        if self.proc.poll() is not None:
+            raise RuntimeError("recorder exited:\n" + self._log_tail())
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        if not self.proc:
+            return
+        if self.proc.poll() is None:
+            try:
+                if self.source == "wayland":
+                    self.proc.send_signal(signal.SIGINT)
+                else:
+                    self.proc.stdin.write(b"q")
+                    self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            try:
+                self.proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                self.proc.wait()
+
+    def start_mono(self):
+        """Monotonic time of the first frame in the file, and how it was found."""
+        self.log.flush()
+        with open(self.log.name) as f:
+            text = f.read()
+        m = re.search(r"Input #0.*?start: (-?[\d.]+)", text, re.S)
+        if m:
+            ts = float(m.group(1))
+            # Sampled together at launch, so both clocks map to each other.
+            if abs(ts - self.launch_wall) < 60:
+                return self.launch_mono + (ts - self.launch_wall), "wall clock"
+            if abs(ts - self.launch_mono) < 60:
+                return ts, "monotonic clock"
+        return self.launch_mono, "launch time (approximate, use --offset)"
+
+    def duration(self):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", self.path],
+                             capture_output=True, text=True).stdout.strip()
+        try:
+            return float(out)
+        except ValueError:
+            return None
+
+    def _log_tail(self, n=15):
+        self.log.flush()
+        with open(self.log.name) as f:
+            return "".join(f.readlines()[-n:])
+
+    def cleanup(self, keep=False):
+        self.log.close()
+        if keep:
+            print("recorder log kept: %s" % self.log.name, file=sys.stderr)
+        else:
+            os.unlink(self.log.name)
+
+
+# ---------------------------------------------------------------------
+# Sequence building
+# ---------------------------------------------------------------------
+def build_frames(events, t0, end):
+    """events: [(t_monotonic, delta)] -> format frames on [0, end]."""
+    state = dict(NEUTRAL)
+    frames, before = [], {}
+    for mono, delta in events:
+        t = round(mono - t0, 4)
+        if t < 0:
+            before.update(delta)  # happened before the first video frame
+            state.update(delta)
+            continue
+        if end is not None and t >= end:
+            break
+        frames.append([t, delta])
+        state.update(delta)
+    first = {k: v for k, v in before.items() if v != NEUTRAL[k]}
+    if first:
+        frames.insert(0, [0.0, first])
+    end = round(end if end is not None else (frames[-1][0] if frames else 0.0), 4)
+    # Close on neutral, so a looped replay restarts from rest; even with
+    # nothing to reset, the closing entry pins the loop to the video.
+    reset = {k: NEUTRAL[k] for k, v in state.items() if v != NEUTRAL[k]}
+    if frames or reset or end > 0:
+        frames.append([end, reset])
+    return frames
+
+
+def save(path, frames, video):
+    data = {"version": 1, "channels": list(CHANNELS),
+            "duration": frames[-1][0] if frames else 0.0, "frames": frames}
+    if video:
+        data["video"] = os.path.basename(video)
+    with open(path, "w") as f:
+        json.dump(data, f, indent=1)
+
+
+# ---------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------
+def list_all():
+    pads = Pads()
+    n = pygame.joystick.get_count()
+    print("controllers:")
+    for i in range(n):
+        ok = "game controller" if sdlpad.is_controller(i) else "NOT mapped by SDL"
+        print("  %d  %s  (%s)" % (i, pygame.joystick.Joystick(i).get_name(), ok))
+    if not n:
+        print("  none found")
+    print("sources:  default = %s" % (default_source() or "none available"))
+    print("  x11       desktop via ffmpeg x11grab" + ("" if os.environ.get("DISPLAY") else "  (no $DISPLAY)"))
+    print("  wayland   desktop via wf-recorder" + ("" if shutil.which("wf-recorder") else "  (wf-recorder not installed)"))
+    for dev in sorted(d for d in os.listdir("/dev") if d.startswith("video")):
+        print("  /dev/%s" % dev)
+    print("  none      controller only")
+    del pads
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Record the screen and a USB controller "
+                                 "into a video + sequence JSON for record.py.")
+    ap.add_argument("name", nargs="?", help="output name, without extension "
+                    "(default game_<date>)")
+    ap.add_argument("--source", help="x11, wayland, /dev/videoN (capture card) or none")
+    ap.add_argument("--controller", type=int, help="controller index (see --list)")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--size", help="capture size WxH (default: whole screen / device default)")
+    ap.add_argument("--width", type=int, default=1280,
+                    help="scale the video to this width, 0 to keep (default 1280)")
+    ap.add_argument("--input-format", help="v4l2 input format, e.g. mjpeg")
+    ap.add_argument("--audio", help="also record sound, e.g. pulse:default or alsa:hw:1,0")
+    ap.add_argument("--encoder", default="libx264", help="e.g. h264_v4l2m2m on a Pi 4")
+    ap.add_argument("--deadzone", type=float, default=DEADZONE,
+                    help="stick dead zone, 0..1 (default %.2f)" % DEADZONE)
+    ap.add_argument("--offset", type=float, default=0.0,
+                    help="shift the controller later (+) or earlier (-) in seconds")
+    ap.add_argument("--duration", type=float, help="stop by itself after this many seconds")
+    ap.add_argument("--stop-button", choices=sorted(STOP_BUTTONS),
+                    help="stop the recording from the pad with this button")
+    ap.add_argument("--test", action="store_true", help="print the deltas, record nothing")
+    ap.add_argument("--list", action="store_true", help="list controllers and sources")
+    a = ap.parse_args()
+
+    if a.list:
+        list_all()
+        return
+
+    pads = Pads(a.controller)
+    pads.scan()
+    if not pads.open:
+        print("waiting for a controller…", file=sys.stderr)
+    state = PadState(a.deadzone)
+    stop_button = STOP_BUTTONS.get(a.stop_button)
+
+    if a.test:
+        t0 = time.monotonic()
+
+        def show(t, delta):
+            if delta:
+                print("%7.3f  %s" % (t - t0, json.dumps(delta)), flush=True)
+        try:
+            read_pad(pads, state, show, lambda: False, stop_button)
+        except KeyboardInterrupt:
+            pass
+        return
+
+    name = a.name or time.strftime("game_%Y%m%d_%H%M%S")
+    name = os.path.splitext(name)[0] if name.endswith((".json", ".mp4")) else name
+    json_path = name + ".json"
+    source = a.source or default_source()
+    if source is None:
+        sys.exit("no screen to record: pass --source /dev/videoN, or --source none")
+    if source not in ("x11", "wayland", "none") and not os.path.exists(source):
+        sys.exit("no such source: %s" % source)
+    screen = None if source == "none" else Screen(source, name + ".mp4", a)
+
+    events = []
+    stopping = {"flag": False}
+    signal.signal(signal.SIGINT, lambda *_: stopping.update(flag=True))
+    signal.signal(signal.SIGTERM, lambda *_: stopping.update(flag=True))
+
+    if screen:
+        try:
+            screen.start()
+        except RuntimeError as e:
+            screen.cleanup(keep=True)
+            sys.exit(str(e))
+    rec_start = time.monotonic()
+    deadline = rec_start + a.duration if a.duration else None
+    last_print = [0.0]
+
+    def record(t, delta):
+        if delta:
+            events.append((t, delta))
+        if t - last_print[0] >= 1.0:
+            last_print[0] = t
+            print("\r● rec  %6.1f s  %5d events  %s" % (
+                t - rec_start, len(events),
+                "Ctrl+C to stop" if not stop_button else
+                "%s or Ctrl+C to stop" % a.stop_button), end="", file=sys.stderr, flush=True)
+
+    def should_stop():
+        if stopping["flag"]:
+            return True
+        if deadline and time.monotonic() >= deadline:
+            return True
+        if screen and not screen.alive():
+            print("\nrecorder stopped unexpectedly", file=sys.stderr)
+            return True
+        return False
+
+    failed = False
+    try:
+        read_pad(pads, state, record, should_stop, stop_button)
+    finally:
+        rec_stop = time.monotonic()
+        print("\nstopping…", file=sys.stderr)
+        if screen:
+            screen.stop()
+            t0, how = screen.start_mono()
+            end = screen.duration()
+            if end is None:
+                failed = True
+                print("! the video could not be read, sequence kept on the "
+                      "recording time", file=sys.stderr)
+                end = rec_stop - t0
+            screen.cleanup(keep=failed)
+        else:
+            t0, how, end = rec_start, "recording start", rec_stop - rec_start
+        t0 -= a.offset
+        frames = build_frames(events, t0, end)
+        save(json_path, frames, screen.path if screen and not failed else None)
+        print("synced on the %s" % how, file=sys.stderr)
+        if screen and not failed:
+            print("video     %s  (%.1f s)" % (screen.path, end))
+        print("sequence  %s  (%d frames)" % (json_path, len(frames)))
+        print("replay:   python3 ../raspberrypi_control_ui/record.py, then load %s"
+              % (screen.path if screen and not failed else json_path))
+
+
+if __name__ == "__main__":
+    main()

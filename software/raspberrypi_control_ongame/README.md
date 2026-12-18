@@ -1,0 +1,70 @@
+# Manière 3 : enregistrer une vraie partie (`raspberrypi_control_ongame/`)
+
+On joue normalement, avec une vraie manette USB branchée sur le Raspberry
+Pi. `record_game.py` enregistre **l'écran** en vidéo (`.mp4`) et **tous les
+gestes de la manette** dans un `.json` du même nom, au format de
+[`FORMAT_JSON.md`](../../FORMAT_JSON.md). Le `.json` contient le nom de sa
+vidéo : on rejoue la paire telle quelle dans `record.py` (ou `show.py`).
+
+```bash
+pip install pygame          # + ffmpeg (sudo apt install ffmpeg)
+cd software/raspberrypi_control_ongame
+
+python3 record_game.py --list                # manettes et sources vidéo trouvées
+python3 record_game.py --test                # affiche ce que la manette envoie
+python3 record_game.py partie1               # partie1.mp4 + partie1.json, Ctrl+C pour arrêter
+python3 record_game.py partie1 --stop-button back   # arrêter avec le bouton Back
+
+# rejouer sur la manette robot, synchronisé avec la vidéo
+python3 ../raspberrypi_control_ui/record.py /dev/ttyACM0    # puis load partie1.mp4
+python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
+```
+
+## Sources vidéo
+
+| `--source` | Ce qui est filmé |
+|---|---|
+| `x11` (défaut sous X11) | le bureau du Pi, via `ffmpeg -f x11grab` (le jeu tourne sur le Pi) |
+| `wayland` (défaut sous Wayland) | le bureau du Pi via `wf-recorder` (`sudo apt install wf-recorder`) |
+| `/dev/video0` | une carte d'acquisition HDMI (jeu sur console) ; ajouter `--input-format mjpeg` si l'image est saccadée |
+| `none` | pas de vidéo, seulement le `.json` |
+
+Options utiles : `--size 1920x1080` (taille de capture), `--width 1280`
+(largeur de la vidéo enregistrée, `0` = inchangée), `--fps 30`,
+`--audio pulse:default` ou `--audio alsa:hw:1,0` (son), `--duration 60`,
+`--encoder h264_v4l2m2m` (encodeur matériel du Pi 4).
+
+## Ce qui est enregistré
+
+La manette est lue par la couche *GameController* de SDL (pygame) : A/B/X/Y
+et les axes sont les mêmes quelle que soit la manette (Xbox 360, Xbox One,
+8BitDo…). Seul ce que le robot sait jouer est gardé :
+
+| Manette | Canal |
+|---|---|
+| sticks gauche / droit | `joyL`, `joyR` (zone morte réglable, `--deadzone 0.12`) |
+| gâchettes LT / RT | `trigL`, `trigR` |
+| A, B, X, Y | `button` — un seul servo : le dernier bouton appuyé l'emporte |
+| croix | `arrow` — idem, une diagonale devient la dernière direction appuyée |
+| LB/RB, clics de sticks, Back/Start/Guide | ignorés (pas de servo) |
+
+Comme dans `record.py`, sticks et gâchettes sont échantillonnés toutes les
+30 ms (seulement s'ils changent) et les boutons sont notés à l'instant
+exact.
+
+## Synchronisation
+
+Le temps `0` du `.json` est la **première image de la vidéo** : ffmpeg
+donne l'horodatage de sa première image, et les gestes sont recalés
+dessus. Ce que la manette faisait déjà à ce moment devient la première
+entrée à `0`, et une dernière entrée à la fin de la vidéo remet tout au
+neutre, pour que la boucle reparte manette au repos.
+
+Avec `wf-recorder` (Wayland), cet horodatage n'existe pas : le décalage
+restant (de l'ordre de 0,1 à 0,3 s) se corrige avec `--offset 0.2`
+(positif = gestes plus tard).
+
+## Permissions
+
+Si `--list` ne trouve aucune manette, ajouter l'utilisateur au groupe
+`input` (`sudo usermod -aG input $USER`, puis se reconnecter).

@@ -13,6 +13,7 @@ une vidéo, pour une installation qui tourne sans opérateur.
 | `hardware/` | sources FreeCAD (`.FCStd`) et STL prêts à imprimer : coques, plaques, supports servo, mécanisme joystick PTFE, outil de perçage |
 | `software/esp/` | firmware MicroPython de l'ESP32-C3 (`main_offline.py`, `main_wifi.py`, `boot.py`, `lib/servo.py`, `tools/servo_helper.py`) |
 | `software/raspberrypi_control_ui/` | **manière 1, avec interface** : `record.py` (interface Tk : pilotage, enregistrement, édition face à une vidéo), `show.py` (lecture plein écran synchronisée pour l'installation), exemple `gameplay1.webm` + `gameplay1.json`, séquence de test `button_test.json` |
+| `software/raspberrypi_control_ongame/` | **manière 3, en jouant** : `record_game.py` enregistre l'écran (vidéo) et une vraie manette USB (`.json`) pendant une partie ; la paire se rejoue dans `record.py` / `show.py` — voir son `README.md` |
 | `software/raspberrypi_control_handwrited/` | **manière 2, à la main** : `boucle.py`, séquence écrite directement dans le code et jouée en boucle |
 | `img/` | photos de montage et schéma de câblage (`img/GPIO_servo`) |
 | `FORMAT_JSON.md` | format des séquences |
@@ -264,6 +265,20 @@ ser.write(b'{"button": "A"}\n')               # un objet JSON par ligne, termin�
   tard, même sans `{"stop": 1}`.
 - Pour des valeurs calculées : `ser.write((json.dumps(msg) + "\n").encode())`.
 - Inutile d'envoyer plus vite que 50 Hz, les servos ne suivent pas au-delà.
+
+### Manière 3 : en jouant (`raspberrypi_control_ongame/`)
+
+On joue une vraie partie avec une manette USB branchée sur le Pi :
+`record_game.py` filme l'écran (bureau X11/Wayland ou carte d'acquisition
+HDMI) et enregistre les gestes dans un `.json` du même nom, calé sur la
+première image de la vidéo. On ouvre ensuite la vidéo dans `record.py`
+pour la rejouer sur la manette robot. Dépendances : `pygame`, `ffmpeg`.
+Détails dans [`software/raspberrypi_control_ongame/README.md`](software/raspberrypi_control_ongame/README.md).
+
+```bash
+cd software/raspberrypi_control_ongame
+python3 record_game.py partie1        # partie1.mp4 + partie1.json, Ctrl+C pour arrêter
+```
 
 ## Assemblage
 
