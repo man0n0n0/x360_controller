@@ -11,6 +11,7 @@ replays the controller movements on the rig over USB. Two uses:
 
     python3 show.py --preview                         # pick a recording in a dialog
     python3 show.py partie1.mp4 --preview             # partie1.json is found next to it
+    py show.py partie1.mp4 --preview --port COM5      # preview + the rig moving (Windows)
     python3 show.py film.mp4 sequence.json /dev/ttyACM0   # installation, full screen
     py show.py film.mp4 sequence.json COM3            # Windows
 
@@ -166,10 +167,14 @@ class NoLink:
 
 
 def open_link(port, required):
-    """The rig on `port`, or NoLink if it cannot be reached and the rig is
-    optional (preview). An installation run (required) stops instead."""
+    """(link, status, ok): the rig on `port`, or NoLink if there is no
+    port or it cannot be opened and the rig is optional (preview). An
+    installation run (required) stops instead. `status` is the line the
+    preview overlay shows, ok None / True / False for none / on / failed."""
+    if not port:
+        return NoLink(), "manette robot : aucune", None
     try:
-        return Link(port)
+        return Link(port), "manette robot : %s" % port, True
     except ImportError:
         why = "pyserial is not installed (pip install pyserial)"
     except Exception as e:
@@ -177,7 +182,7 @@ def open_link(port, required):
     if required:
         sys.exit(why)
     print("no controller rig: %s. Preview only." % why, file=sys.stderr)
-    return NoLink()
+    return NoLink(), "manette robot : %s indisponible" % port, False
 
 
 # ---------------------------------------------------------------------
@@ -280,11 +285,12 @@ FACE = {"A": (87, 179, 91), "B": (220, 78, 75), "X": (61, 134, 242), "Y": (238, 
 DIM, LIT, BG = (90, 90, 100), (235, 235, 240), (16, 16, 18, 190)
 
 
-def draw_overlay(pygame, screen, state, t, duration, font):
+def draw_overlay(pygame, screen, state, t, duration, font, rig=None):
     """The recorded controller state at time t, bottom left: sticks,
-    triggers, d-pad and face buttons, lit when active."""
+    triggers, d-pad and face buttons, lit when active. `rig` is the
+    (status, ok) line about the controller rig, shown underneath."""
     k = screen.get_height() / 720.0
-    W, H = int(380 * k), int(150 * k)
+    W, H = int(380 * k), int(176 * k)
     panel = pygame.Surface((W, H), pygame.SRCALPHA)
     panel.fill(BG)
 
@@ -322,6 +328,11 @@ def draw_overlay(pygame, screen, state, t, duration, font):
         pygame.draw.circle(panel, FACE[name], c, r, 0 if on else max(1, int(2 * k)))
     label = font.render("%5.1f / %.1f s" % (t, duration), True, LIT)
     panel.blit(label, ((W - label.get_width()) // 2, int(6 * k)))
+    if rig:
+        text, ok = rig
+        color = {True: (110, 200, 120), False: (230, 90, 80)}.get(ok, DIM)
+        line = font.render(text, True, color)
+        panel.blit(line, ((W - line.get_width()) // 2, int(146 * k)))
     screen.blit(panel, (int(16 * k), screen.get_height() - H - int(16 * k)))
 
 
@@ -356,6 +367,9 @@ def main():
                     help="window, controller overlay, loop, rig optional")
     ap.add_argument("--window", action="store_true", help="a window instead of full screen")
     ap.add_argument("--loop", action="store_true", help="restart until stopped")
+    ap.add_argument("--port", dest="port_opt", metavar="PORT",
+                    help="serial port of the rig, e.g. COM5 (same as the 3rd argument); "
+                    "in preview the rig moves only when a port is given")
     a = ap.parse_args()
 
     video = a.video
@@ -385,8 +399,13 @@ def main():
     ffmpeg = find_ffmpeg()
     frames = load_sequence(sequence)
     duration = frames[-1][0] if frames else 0.0
-    # The rig is optional in preview, unless a port is named explicitly.
-    link = open_link(a.port or PORT, required=not a.preview or bool(a.port))
+    # Preview: the rig moves only if a port is given, and an unreachable
+    # one only shows in the overlay. Installation: the rig is required.
+    port = a.port_opt or a.port
+    if a.preview:
+        link, rig_text, rig_ok = open_link(port, required=False)
+    else:
+        link, rig_text, rig_ok = open_link(port or PORT, required=True)
 
     pygame.init()
     pygame.mouse.set_visible(not fullscreen)
@@ -473,7 +492,8 @@ def main():
                     while next_delta < len(frames) and frames[next_delta][0] <= now:
                         shown.update(frames[next_delta][1])
                         next_delta += 1
-                    draw_overlay(pygame, screen, shown, min(now, duration), duration, font)
+                    draw_overlay(pygame, screen, shown, min(now, duration), duration,
+                                 font, (rig_text, rig_ok))
                 pygame.display.flip()
 
             # Stop the decoder and let it exit before closing the pipe:
@@ -493,6 +513,10 @@ def main():
             for t in threads:
                 t.join(timeout=1)
             stop.clear()
+            # The pass may end with the video a hair before the sequence's
+            # closing entry is due, which then never goes out: start the
+            # next pass from neutral, not with a trigger still pulled.
+            link.send(NEUTRAL)
 
     finally:
         # Runs on ESC, on a normal finish, and on any crash — the rig

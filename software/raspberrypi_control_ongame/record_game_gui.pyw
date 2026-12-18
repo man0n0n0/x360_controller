@@ -143,6 +143,14 @@ class App(tk.Tk):
         ttk.Checkbutton(form, text="Arrêter avec le bouton Back de la manette",
                         variable=self.back_stop).grid(row=4, column=1, sticky="w")
 
+        ttk.Label(form, text="Robot").grid(row=5, column=0, sticky="w")
+        robot = ttk.Frame(form)
+        robot.grid(row=5, column=1, sticky="w")
+        self.port = ttk.Combobox(robot, state="readonly", width=28)
+        self.port.pack(side="left")
+        ttk.Button(robot, text="↻", width=3, command=self._scan_ports).pack(side="left", padx=4)
+        self._scan_ports()
+
         btns = ttk.Frame(self)
         btns.pack(fill="x", **pad)
         self.rec_btn = ttk.Button(btns, text="● Enregistrer", command=self._toggle_rec)
@@ -259,9 +267,31 @@ class App(tk.Tk):
         self.rec_btn.state(["disabled"])
         self.status.config(text="Bougez les sticks et appuyez sur les boutons…")
 
+    def _scan_ports(self):
+        """List the serial ports; the ESP32 of the rig is picked when seen."""
+        self.port_opts = [("", "aucun (aperçu seul)")]
+        try:
+            from serial.tools import list_ports
+            # hwid "n/a": the legacy ttyS* entries Linux lists for every
+            # possible UART, with no device behind them.
+            ports = sorted((p for p in list_ports.comports() if p.hwid != "n/a"),
+                           key=lambda p: p.device)
+            for p in ports:
+                self.port_opts.append((p.device, "%s  %s" % (p.device, p.description or "")))
+            # Espressif's USB vendor id: the ESP32-C3's own USB port.
+            esp = [i for i, p in enumerate(ports, 1) if p.vid == 0x303A]
+        except ImportError:
+            esp = []
+        self.port.config(values=[label for _, label in self.port_opts])
+        self.port.current(esp[0] if esp else 0)
+
     def _preview(self):
-        """Open show.py in preview: the last recording, or one to pick."""
+        """Open show.py in preview: the last recording, or one to pick.
+        With a robot port chosen, the rig plays the moves at the same time."""
         args = [os.path.join(HERE, "show.py"), "--preview"]
+        port = self.port_opts[self.port.current()][0]
+        if port:
+            args += ["--port", port]
         if self.last_video and self.last_video.endswith(".mp4") \
                 and os.path.exists(self.last_video):
             args.insert(1, self.last_video)

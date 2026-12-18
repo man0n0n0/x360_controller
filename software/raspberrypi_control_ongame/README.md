@@ -55,9 +55,16 @@ port COM, pour `record.py` / `show.py`.
 **▶ Prévisualiser** ouvre le dernier enregistrement (ou en fait choisir
 un) dans une fenêtre, en boucle, avec la manette enregistrée dessinée
 par-dessus l'image (sticks, gâchettes, croix, A/B/X/Y) : on vérifie que
-les gestes tombent au bon moment. Pas besoin de la manette robot ; si
-elle est branchée, `show.py fichier.mp4 fichier.json COM3` la pilote en
-même temps. Touches : `O` cache / montre la manette, `Échap` ou `Q`
+les gestes tombent au bon moment. Pas besoin de la manette robot.
+
+**La manette robot bouge en même temps** si on choisit son port dans la
+liste **Robot** (port série de l'ESP32 par USB, `COM3`, `COM5`… ; il est
+sélectionné tout seul quand la fenêtre le reconnaît, bouton ↻ pour
+relister après l'avoir branché). Le bas de l'aperçu indique
+« manette robot : COM5 » en vert, ou en rouge si le port ne répond pas
+(l'aperçu continue sans elle). La manette est remise au neutre à chaque
+tour de boucle et quand on ferme. En ligne de commande :
+`py show.py partie.mp4 --preview --port COM5`. Touches : `O` cache / montre la manette, `Échap` ou `Q`
 ferme. En ligne de commande : `py show.py --preview`.
 
 **Tester la manette** affiche ce que la manette envoie, sans rien
