@@ -18,7 +18,8 @@ the installation through show.py.
     python3 record_game.py --test             # print what the pad sends
     python3 record_game.py --list             # list controllers / sources
 
-Requires pygame (`pip install pygame`) and ffmpeg, either on the PATH or
+Requires pygame or pygame-ce (`pip install pygame-ce`: it has wheels
+for every recent Python, pygame stops at 3.13) and ffmpeg, either on the PATH or
 from `pip install imageio-ffmpeg` (wf-recorder instead for a Wayland
 desktop). On Windows, double-click Enregistrer_une_partie.bat instead:
 it installs all of this and opens record_game_gui.pyw. Runs on Linux (Raspberry
@@ -105,7 +106,7 @@ try:
     import pygame
     from pygame._sdl2 import controller as sdlpad
 except ImportError:
-    sys.exit("pygame 2 is required:  pip install pygame")
+    sys.exit("pygame is required:  pip install pygame-ce")
 
 
 FLUSH_MS = 30            # analogue coalescing, same as record.py
@@ -239,7 +240,7 @@ class Pads:
         jid = pygame.joystick.Joystick(i).get_instance_id()
         if jid not in self.open:
             self.open[jid] = sdlpad.Controller(i)
-            print("controller: %s" % sdlpad.name_forindex(i), file=sys.stderr)
+            print("controller: %s" % pygame.joystick.Joystick(i).get_name(), file=sys.stderr)
 
     def handle(self, ev):
         """Device add / remove; returns True if a pad was removed."""

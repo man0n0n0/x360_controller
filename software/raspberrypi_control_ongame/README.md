@@ -7,7 +7,7 @@ gestes de la manette** dans un `.json` du même nom, au format de
 vidéo : on rejoue la paire telle quelle dans `record.py` (ou `show.py`).
 
 ```bash
-pip install pygame          # + ffmpeg (sudo apt install ffmpeg)
+pip install pygame-ce       # (ou pygame) + ffmpeg : sudo apt install ffmpeg
 cd software/raspberrypi_control_ongame
 
 python3 record_game.py --list                # manettes et sources vidéo trouvées
@@ -25,8 +25,8 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 1. Brancher la manette USB.
 2. Double-cliquer sur **`Enregistrer_une_partie.bat`**.
    - La première fois, il installe tout seul ce qu'il faut (Python si
-     besoin via `winget`, puis pygame et ffmpeg dans un dossier `.venv` à
-     côté) : environ une minute, une connexion internet est nécessaire.
+     besoin via `winget`, puis pygame-ce et ffmpeg dans un dossier `.venv`
+     à côté) : environ une minute, une connexion internet est nécessaire.
      Si Python vient d'être installé, il demande de double-cliquer une
      deuxième fois.
    - Les fois suivantes, la fenêtre s'ouvre directement.
@@ -35,6 +35,12 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 4. **■ Arrêter**, ou le bouton **Back** de la manette. La vidéo et le
    `.json` sont dans le dossier `enregistrements/` (bouton *Ouvrir le
    dossier*).
+
+Si une installation a échoué, il suffit de relancer le `.bat` : il
+détecte un `.venv` incomplet et le refait. On utilise `pygame-ce` (la
+version communautaire de pygame, compatible) parce que `pygame` n'a pas
+de paquet tout prêt pour Python 3.14 et plus : pip essaie alors de le
+compiler et échoue (`No module named 'setuptools._distutils.msvccompiler'`).
 
 **Tester la manette** affiche ce que la manette envoie, sans rien
 enregistrer. La même fenêtre marche sous Linux :
