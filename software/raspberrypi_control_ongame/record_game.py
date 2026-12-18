@@ -241,6 +241,87 @@ RAW_HAT = {(0, 1): pygame.CONTROLLER_BUTTON_DPAD_UP, (0, -1): pygame.CONTROLLER_
            (-1, 0): pygame.CONTROLLER_BUTTON_DPAD_LEFT, (1, 0): pygame.CONTROLLER_BUTTON_DPAD_RIGHT}
 
 
+class XInput:
+    """Xbox pads read straight from Windows' XInput (the xusb22.sys driver),
+    without SDL: polled with ctypes, so it needs no window, no message
+    pump and no focus. Produces the same (kind, code, value) inputs as the
+    SDL path; when both see the same pad the duplicates are harmless,
+    since PadState only reports actual changes."""
+
+    BUTTONS = {
+        0x1000: pygame.CONTROLLER_BUTTON_A, 0x2000: pygame.CONTROLLER_BUTTON_B,
+        0x4000: pygame.CONTROLLER_BUTTON_X, 0x8000: pygame.CONTROLLER_BUTTON_Y,
+        0x0001: pygame.CONTROLLER_BUTTON_DPAD_UP, 0x0002: pygame.CONTROLLER_BUTTON_DPAD_DOWN,
+        0x0004: pygame.CONTROLLER_BUTTON_DPAD_LEFT, 0x0008: pygame.CONTROLLER_BUTTON_DPAD_RIGHT,
+        0x0020: pygame.CONTROLLER_BUTTON_BACK, 0x0010: pygame.CONTROLLER_BUTTON_START,
+    }
+    RESCAN = 1.0              # s; polling an empty slot is slow, so rarely
+
+    def __init__(self, dll=None):
+        import ctypes
+
+        class Gamepad(ctypes.Structure):
+            _fields_ = [("buttons", ctypes.c_ushort), ("lt", ctypes.c_ubyte),
+                        ("rt", ctypes.c_ubyte), ("lx", ctypes.c_short),
+                        ("ly", ctypes.c_short), ("rx", ctypes.c_short),
+                        ("ry", ctypes.c_short)]
+
+        class State(ctypes.Structure):
+            _fields_ = [("packet", ctypes.c_ulong), ("pad", Gamepad)]
+
+        self._ctypes, self._State = ctypes, State
+        self.dll = dll
+        if self.dll is None and WINDOWS:
+            for name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                try:
+                    self.dll = ctypes.WinDLL(name)
+                    break
+                except OSError:
+                    pass
+        self.last = {}            # slot -> last (buttons, lt, rt, lx, ly, rx, ry)
+        self._next_scan = 0.0
+
+    def __bool__(self):
+        return self.dll is not None
+
+    def poll(self):
+        out = []
+        now = time.monotonic()
+        scan = now >= self._next_scan
+        if scan:
+            self._next_scan = now + self.RESCAN
+        for slot in range(4):
+            if slot not in self.last and not scan:
+                continue
+            st = self._State()
+            if self.dll.XInputGetState(slot, self._ctypes.byref(st)) != 0:
+                if self.last.pop(slot, None) is not None:
+                    print("controller unplugged (XInput %d)" % slot, file=sys.stderr)
+                    out.append(("unplug", slot, None))
+                continue
+            g = st.pad
+            cur = (g.buttons, g.lt, g.rt, g.lx, g.ly, g.rx, g.ry)
+            old = self.last.get(slot)
+            if old is None:
+                print("controller: Xbox pad on XInput %d" % slot, file=sys.stderr)
+                old = (0, 0, 0, 0, 0, 0, 0)
+            self.last[slot] = cur
+            if cur == old:
+                continue
+            changed = cur[0] ^ old[0]
+            for mask, code in self.BUTTONS.items():
+                if changed & mask:
+                    out.append(("button", code, bool(cur[0] & mask)))
+            # XInput's Y axes point up; the sequence format's point down.
+            out += [("axis", pygame.CONTROLLER_AXIS_LEFTX, g.lx),
+                    ("axis", pygame.CONTROLLER_AXIS_LEFTY, min(-g.ly, 32767)),
+                    ("axis", pygame.CONTROLLER_AXIS_RIGHTX, g.rx),
+                    ("axis", pygame.CONTROLLER_AXIS_RIGHTY, min(-g.ry, 32767)),
+                    ("axis", pygame.CONTROLLER_AXIS_TRIGGERLEFT, g.lt * 32767 // 255),
+                    ("axis", pygame.CONTROLLER_AXIS_TRIGGERRIGHT, g.rt * 32767 // 255)]
+        return out
+
+
 class Pads:
     """Opens every game controller SDL sees, including ones plugged in later."""
 
@@ -251,10 +332,17 @@ class Pads:
         self.open = {}            # instance id -> Controller
         self.raw = {}             # instance id -> Joystick (no SDL mapping)
         self.hats = {}            # instance id -> last hat value
+        self.xinput = XInput()    # Windows only; falsy elsewhere
 
     def scan(self):
         for i in range(pygame.joystick.get_count()):
             self._add(i)
+        if self.xinput:
+            self.xinput.poll()    # reports the Xbox pads already plugged in
+
+    @property
+    def any(self):
+        return bool(self.open or self.raw or (self.xinput and self.xinput.last))
 
     def _add(self, i):
         if self.index is not None and i != self.index:
@@ -325,11 +413,29 @@ class Pads:
 
 def read_pad(pads, state, on_delta, should_stop, stop_button=None):
     """Event loop. on_delta(t_monotonic, delta) is called for every change."""
+    def apply(inputs, now):
+        """Feed inputs to the state; True when the stop button is pressed."""
+        for kind, code, value in inputs:
+            if kind == "axis":
+                state.axis(code, value)
+            elif kind == "unplug":
+                on_delta(now, state.release_all())
+            elif stop_button is not None and code == stop_button:
+                if value:
+                    return True
+            else:
+                on_delta(now, state.press(code, value))
+        return False
+
+    # XInput is polled, so wake often enough to time a quick tap.
+    tick = 4 if pads.xinput else FLUSH_MS
     next_flush = time.monotonic() + FLUSH_MS / 1000
     while not should_stop():
-        timeout = max(0, int((next_flush - time.monotonic()) * 1000))
+        timeout = max(0, min(tick, int((next_flush - time.monotonic()) * 1000)))
         ev = pygame.event.wait(timeout) if timeout else pygame.event.poll()
         now = time.monotonic()
+        if pads.xinput and apply(pads.xinput.poll(), now):
+            return
         while ev.type != pygame.NOEVENT:
             if ev.type == pygame.CONTROLLERAXISMOTION:
                 inputs = [("axis", ev.axis, ev.value)]
@@ -341,14 +447,8 @@ def read_pad(pads, state, on_delta, should_stop, stop_button=None):
                 inputs = pads.translate(ev)
                 if not inputs and pads.handle(ev):
                     on_delta(now, state.release_all())
-            for kind, code, value in inputs:
-                if kind == "axis":
-                    state.axis(code, value)
-                elif stop_button is not None and code == stop_button:
-                    if value:
-                        return
-                else:
-                    on_delta(now, state.press(code, value))
+            if apply(inputs, now):
+                return
             ev = pygame.event.poll()
         if now >= next_flush:
             on_delta(now, state.analog())
@@ -667,7 +767,7 @@ def main():
 
     pads = Pads(a.controller)
     pads.scan()
-    if not pads.open:
+    if not pads.any:
         print("waiting for a controller…", file=sys.stderr)
     state = PadState(a.deadzone)
     stop_button = STOP_BUTTONS.get(a.stop_button)

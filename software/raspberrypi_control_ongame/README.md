@@ -42,6 +42,12 @@ version communautaire de pygame, compatible) parce que `pygame` n'a pas
 de paquet tout prêt pour Python 3.14 et plus : pip essaie alors de le
 compiler et échoue (`No module named 'setuptools._distutils.msvccompiler'`).
 
+La manette de jeu n'a **pas** de port COM : dans le Gestionnaire de
+périphériques, une manette Xbox 360 apparaît avec le pilote `xusb22.sys`,
+c'est normal. Elle est lue directement par XInput (l'interface Windows
+des manettes Xbox), sans réglage. Seul l'ESP32 de la manette robot a un
+port COM, pour `record.py` / `show.py`.
+
 **Tester la manette** affiche ce que la manette envoie, sans rien
 enregistrer. La même fenêtre marche sous Linux :
 `python3 record_game_gui.pyw`.
