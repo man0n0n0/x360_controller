@@ -59,9 +59,28 @@ OUT_DIR = os.path.join(HERE, "enregistrements")
 SCRIPT = os.path.join(HERE, "record_game.py")
 WINDOWS = os.name == "nt"
 
-sys.path.insert(0, HERE)
+def load_recorder():
+    """record_game.py from this folder, by path: a module of the same name
+    elsewhere on sys.path (an older copy in the current directory or in
+    site-packages) must not be picked instead."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("record_game", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["record_game"] = module
+    spec.loader.exec_module(module)
+    missing = [n for n in ("video_sources", "audio_sources", "stop_on_stdin")
+               if not hasattr(module, n)]
+    if missing:
+        raise RuntimeError(
+            "%s est une ancienne version (il manque %s).\n"
+            "Mettez a jour tout le dossier raspberrypi_control_ongame "
+            "(git pull, ou re-telechargez-le en entier), pas seulement "
+            "ce fichier." % (SCRIPT, ", ".join(missing)))
+    return module
+
+
 try:
-    import record_game  # noqa: E402  (sources and devices, same code as the CLI)
+    record_game = load_recorder()  # sources and devices, same code as the CLI
 except BaseException:
     report_error(traceback.format_exc())
     sys.exit(1)
