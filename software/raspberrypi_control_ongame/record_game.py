@@ -215,6 +215,23 @@ class PadState:
         return delta
 
 
+# Fallback for a pad SDL has no GameController mapping for: read it as a
+# raw joystick, assuming the Xbox layout most USB pads copy. The axis
+# order is the one of the platform's Xbox driver (XInput on Windows, xpad
+# on Linux); triggers there rest at -1 and go to +1.
+if WINDOWS:
+    RAW_AXES = {0: ("joyL", 0), 1: ("joyL", 1), 2: ("joyR", 0), 3: ("joyR", 1),
+                4: ("trigL", None), 5: ("trigR", None)}
+else:
+    RAW_AXES = {0: ("joyL", 0), 1: ("joyL", 1), 2: ("trigL", None),
+                3: ("joyR", 0), 4: ("joyR", 1), 5: ("trigR", None)}
+RAW_BUTTONS = {0: pygame.CONTROLLER_BUTTON_A, 1: pygame.CONTROLLER_BUTTON_B,
+               2: pygame.CONTROLLER_BUTTON_X, 3: pygame.CONTROLLER_BUTTON_Y,
+               6: pygame.CONTROLLER_BUTTON_BACK, 7: pygame.CONTROLLER_BUTTON_START}
+RAW_HAT = {(0, 1): pygame.CONTROLLER_BUTTON_DPAD_UP, (0, -1): pygame.CONTROLLER_BUTTON_DPAD_DOWN,
+           (-1, 0): pygame.CONTROLLER_BUTTON_DPAD_LEFT, (1, 0): pygame.CONTROLLER_BUTTON_DPAD_RIGHT}
+
+
 class Pads:
     """Opens every game controller SDL sees, including ones plugged in later."""
 
@@ -223,6 +240,8 @@ class Pads:
         sdlpad.init()
         self.index = index
         self.open = {}            # instance id -> Controller
+        self.raw = {}             # instance id -> Joystick (no SDL mapping)
+        self.hats = {}            # instance id -> last hat value
 
     def scan(self):
         for i in range(pygame.joystick.get_count()):
@@ -232,9 +251,15 @@ class Pads:
         if self.index is not None and i != self.index:
             return
         if not sdlpad.is_controller(i):
-            name = pygame.joystick.Joystick(i).get_name()
-            print("! %s is not a known game controller (set SDL_GAMECONTROLLERCONFIG)"
-                  % name, file=sys.stderr)
+            joy = pygame.joystick.Joystick(i)
+            jid = joy.get_instance_id()
+            if jid not in self.raw:
+                joy.init()
+                self.raw[jid] = joy
+                print("controller: %s (unknown to SDL, read with the standard Xbox "
+                      "layout: %d axes, %d buttons, %d hats)"
+                      % (joy.get_name(), joy.get_numaxes(), joy.get_numbuttons(),
+                         joy.get_numhats()), file=sys.stderr)
             return
         # Pads already present are reported again by DEVICEADDED at start.
         jid = pygame.joystick.Joystick(i).get_instance_id()
@@ -244,14 +269,49 @@ class Pads:
 
     def handle(self, ev):
         """Device add / remove; returns True if a pad was removed."""
-        if ev.type == pygame.CONTROLLERDEVICEADDED:
+        if ev.type in (pygame.CONTROLLERDEVICEADDED, pygame.JOYDEVICEADDED):
             self._add(ev.device_index)
-        elif ev.type == pygame.CONTROLLERDEVICEREMOVED:
-            pad = self.open.pop(ev.instance_id, None)
+        elif ev.type in (pygame.CONTROLLERDEVICEREMOVED, pygame.JOYDEVICEREMOVED):
+            pad = self.open.pop(ev.instance_id, None) or self.raw.pop(ev.instance_id, None)
             if pad:
                 print("controller unplugged", file=sys.stderr)
                 return True
         return False
+
+    def translate(self, ev):
+        """Raw joystick event of an unmapped pad -> [(kind, code, value)],
+        kind "axis" (GameController axis, value -32768..32767) or "button"
+        (GameController button, value pressed). Empty for anything else,
+        including the raw events SDL also sends for mapped pads."""
+        jid = getattr(ev, "instance_id", None)
+        if jid not in self.raw:
+            return []
+        if ev.type == pygame.JOYAXISMOTION and ev.axis in RAW_AXES:
+            name, i = RAW_AXES[ev.axis]
+            if i is None:         # trigger: -1..1 at rest..pulled -> 0..1
+                v = int((ev.value + 1.0) / 2.0 * 32767)
+                code = (pygame.CONTROLLER_AXIS_TRIGGERLEFT if name == "trigL"
+                        else pygame.CONTROLLER_AXIS_TRIGGERRIGHT)
+            else:
+                v = int(ev.value * 32767)
+                code = {("joyL", 0): pygame.CONTROLLER_AXIS_LEFTX,
+                        ("joyL", 1): pygame.CONTROLLER_AXIS_LEFTY,
+                        ("joyR", 0): pygame.CONTROLLER_AXIS_RIGHTX,
+                        ("joyR", 1): pygame.CONTROLLER_AXIS_RIGHTY}[(name, i)]
+            return [("axis", code, v)]
+        if ev.type in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP) and ev.button in RAW_BUTTONS:
+            return [("button", RAW_BUTTONS[ev.button], ev.type == pygame.JOYBUTTONDOWN)]
+        if ev.type == pygame.JOYHATMOTION and ev.hat == 0:
+            # A hat is one value: release the old direction, press the new.
+            old = self.hats.get(jid, (0, 0))
+            self.hats[jid] = ev.value
+            out = []
+            for hat, down in ((old, False), (ev.value, True)):
+                for axis in ((hat[0], 0), (0, hat[1])):
+                    if axis != (0, 0) and axis in RAW_HAT:
+                        out.append(("button", RAW_HAT[axis], down))
+            return out
+        return []
 
 
 def read_pad(pads, state, on_delta, should_stop, stop_button=None):
@@ -263,18 +323,23 @@ def read_pad(pads, state, on_delta, should_stop, stop_button=None):
         now = time.monotonic()
         while ev.type != pygame.NOEVENT:
             if ev.type == pygame.CONTROLLERAXISMOTION:
-                state.axis(ev.axis, ev.value)
+                inputs = [("axis", ev.axis, ev.value)]
             elif ev.type in (pygame.CONTROLLERBUTTONDOWN, pygame.CONTROLLERBUTTONUP):
-                if stop_button is not None and ev.button == stop_button:
-                    if ev.type == pygame.CONTROLLERBUTTONDOWN:
-                        return
-                else:
-                    on_delta(now, state.press(ev.button,
-                                              ev.type == pygame.CONTROLLERBUTTONDOWN))
+                inputs = [("button", ev.button, ev.type == pygame.CONTROLLERBUTTONDOWN)]
             elif ev.type == pygame.QUIT:
                 return
-            elif pads.handle(ev):
-                on_delta(now, state.release_all())
+            else:
+                inputs = pads.translate(ev)
+                if not inputs and pads.handle(ev):
+                    on_delta(now, state.release_all())
+            for kind, code, value in inputs:
+                if kind == "axis":
+                    state.axis(code, value)
+                elif stop_button is not None and code == stop_button:
+                    if value:
+                        return
+                else:
+                    on_delta(now, state.press(code, value))
             ev = pygame.event.poll()
         if now >= next_flush:
             on_delta(now, state.analog())
@@ -350,9 +415,10 @@ class Screen:
             enc += ["-preset", a.preset, "-crf", str(a.crf)]
         if a.audio:
             enc += ["-c:a", "aac", "-b:a", "128k"]
-        return ([FFMPEG or "ffmpeg", "-hide_banner", "-nostats", "-y",
-                 "-thread_queue_size", "512"]
-                + src + (["-thread_queue_size", "512"] + audio if audio else [])
+        # No -thread_queue_size: ffmpeg 7+ (the one imageio-ffmpeg ships)
+        # rejects it as an input option for gdigrab.
+        return ([FFMPEG or "ffmpeg", "-hide_banner", "-nostats", "-y"]
+                + src + audio
                 + vf + enc + ["-movflags", "+faststart", self.path])
 
     def start(self):
