@@ -11,6 +11,7 @@ the installation through show.py.
 
     python3 record_game.py                    # game_<date>.mp4 + .json, Ctrl+C to stop
     python3 record_game.py run1               # run1.mp4 + run1.json
+    python3 record_game.py run1 --countdown 5 # start after 5 s instead of 20
     python3 record_game.py run1 --stop-button back   # stop from the pad
     python3 record_game.py --source /dev/video0 run1 # HDMI capture card (Linux)
     py record_game.py --source "dshow:USB Video" run1 # capture card (Windows)
@@ -703,6 +704,44 @@ def stop_on_stdin(stopping):
     threading.Thread(target=watch, daemon=True).start()
 
 
+CANCELLED = 2                 # exit status when stopped during the countdown
+
+
+def beep(long=False):
+    """Audible tick for the countdown, so it can be followed from the game."""
+    if WINDOWS:
+        try:
+            import winsound
+            winsound.Beep(1320 if long else 880, 400 if long else 120)
+        except Exception:
+            pass
+    elif sys.stderr and sys.stderr.isatty():
+        print("\a", end="", file=sys.stderr, flush=True)
+
+
+def countdown(seconds, pads, state, events, stopping, stop_button):
+    """Wait before recording; False if stopped meanwhile.
+
+    The pad is read the whole time and its changes kept in `events`: they
+    fall before the first video frame, so build_frames folds them into the
+    starting state, and a stick already held when recording begins is
+    recorded as held. The stop button, Ctrl+C or the GUI cancel it."""
+    end = time.monotonic() + seconds
+    for n in range(seconds, 0, -1):
+        print("\rstarting in %2d s  -  get into the game" % n, end="",
+              file=sys.stderr, flush=True)
+        if n <= 3:
+            beep()
+        second = min(end - (n - 1), end)
+        read_pad(pads, state, lambda t, d: d and events.append((t, d)),
+                 lambda: stopping["flag"] or time.monotonic() >= second, stop_button)
+        if stopping["flag"] or time.monotonic() < second:
+            return False          # Ctrl+C / GUI, or the stop button
+    beep(long=True)
+    print("\r" + " " * 40, end="", file=sys.stderr, flush=True)
+    return True
+
+
 def list_all():
     pads = Pads()
     n = pygame.joystick.get_count()
@@ -753,6 +792,9 @@ def main():
     ap.add_argument("--offset", type=float, default=0.0,
                     help="shift the controller later (+) or earlier (-) in seconds")
     ap.add_argument("--duration", type=float, help="stop by itself after this many seconds")
+    ap.add_argument("--countdown", type=int, default=20,
+                    help="seconds to wait before recording, to get into the game "
+                    "(default 20, 0 to start at once)")
     ap.add_argument("--stop-button", choices=sorted(STOP_BUTTONS),
                     help="stop the recording from the pad with this button")
     ap.add_argument("--test", action="store_true", help="print the deltas, record nothing")
@@ -801,6 +843,11 @@ def main():
     events = []
     signal.signal(signal.SIGINT, lambda *_: stopping.update(flag=True))
     signal.signal(signal.SIGTERM, lambda *_: stopping.update(flag=True))
+
+    if a.countdown > 0 and not countdown(a.countdown, pads, state, events,
+                                         stopping, stop_button):
+        print("\ncancelled before the start: nothing recorded", file=sys.stderr)
+        sys.exit(CANCELLED)
 
     if screen:
         try:

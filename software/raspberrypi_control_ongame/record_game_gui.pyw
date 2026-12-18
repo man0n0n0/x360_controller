@@ -130,9 +130,18 @@ class App(tk.Tk):
         self.audio.current(0)
         self.audio.grid(row=2, column=1, sticky="we")
 
+        ttk.Label(form, text="Départ").grid(row=3, column=0, sticky="w")
+        start = ttk.Frame(form)
+        start.grid(row=3, column=1, sticky="w")
+        self.countdown = tk.IntVar(value=20)
+        ttk.Spinbox(start, from_=0, to=300, width=5,
+                    textvariable=self.countdown).pack(side="left")
+        ttk.Label(start, text="secondes après Enregistrer (le temps de lancer le jeu)"
+                  ).pack(side="left", padx=4)
+
         self.back_stop = tk.BooleanVar(value=True)
         ttk.Checkbutton(form, text="Arrêter avec le bouton Back de la manette",
-                        variable=self.back_stop).grid(row=3, column=1, sticky="w")
+                        variable=self.back_stop).grid(row=4, column=1, sticky="w")
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", **pad)
@@ -188,7 +197,7 @@ class App(tk.Tk):
                 if line.strip():
                     self.lines.put(line.decode("utf-8", "replace"))
             # The counter line only ends when the next one starts: show it now.
-            if "● rec".encode() in buf:
+            if "● rec".encode() in buf or b"starting in" in buf:
                 self.lines.put(buf.decode("utf-8", "replace"))
         if buf.strip():
             self.lines.put(buf.decode("utf-8", "replace"))
@@ -224,12 +233,17 @@ class App(tk.Tk):
             args += ["--audio", audio]
         if self.back_stop.get():
             args += ["--stop-button", "back"]
+        try:
+            wait = max(0, int(self.countdown.get()))
+        except (tk.TclError, ValueError):
+            wait = 20
+        args += ["--countdown", str(wait)]
         self.last_video = path + ".mp4" if source != "none" else path + ".json"
         self._clear_log()
         self._start(args, "rec")
         self.rec_btn.config(text="■ Arrêter")
         self.test_btn.state(["disabled"])
-        self.status.config(text="● Enregistrement…")
+        self.status.config(text="Départ…")
 
     def _toggle_test(self):
         if self.mode == "test":
@@ -259,6 +273,9 @@ class App(tk.Tk):
                     self._finished()
                 elif "● rec" in line:
                     self.status.config(text=line.strip())   # live counter
+                elif "starting in" in line:
+                    n = line.split("starting in", 1)[1].split("s", 1)[0].strip()
+                    self.status.config(text="Départ dans %s s : lancez le jeu" % n)
                 else:
                     self._append(line)
         except queue.Empty:
@@ -267,13 +284,16 @@ class App(tk.Tk):
 
     def _finished(self):
         ok = self.proc.returncode == 0
+        self.proc_status = self.proc.returncode
         mode, self.mode, self.proc = self.mode, None, None
         self.rec_btn.config(text="● Enregistrer")
         self.test_btn.config(text="Tester la manette")
         self.rec_btn.state(["!disabled"])
         self.test_btn.state(["!disabled"])
         if mode == "rec":
-            if ok:
+            if self.proc_status == record_game.CANCELLED:
+                self.status.config(text="Annulé avant le départ : rien d'enregistré")
+            elif ok:
                 self.status.config(text="Terminé : %s" % os.path.basename(self.last_video))
                 self._append("→ dans record.py : load %s" % self.last_video)
             else:

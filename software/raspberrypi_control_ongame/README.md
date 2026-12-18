@@ -12,7 +12,8 @@ cd software/raspberrypi_control_ongame
 
 python3 record_game.py --list                # manettes et sources vidéo trouvées
 python3 record_game.py --test                # affiche ce que la manette envoie
-python3 record_game.py partie1               # partie1.mp4 + partie1.json, Ctrl+C pour arrêter
+python3 record_game.py partie1               # départ après 20 s, Ctrl+C pour arrêter
+python3 record_game.py partie1 --countdown 0  # départ immédiat
 python3 record_game.py partie1 --stop-button back   # arrêter avec le bouton Back
 
 # rejouer sur la manette robot, synchronisé avec la vidéo
@@ -31,7 +32,10 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
      deuxième fois.
    - Les fois suivantes, la fenêtre s'ouvre directement.
 3. Dans la fenêtre : choisir l'image (écran ou carte d'acquisition) et
-   le son, puis **● Enregistrer**. Lancer le jeu et jouer.
+   le son, puis **● Enregistrer**. Un compte à rebours de **20 secondes**
+   (réglable, case *Départ*) laisse le temps de lancer le jeu : trois bips
+   courts à 3‑2‑1, un bip long au départ de l'enregistrement. Back ou
+   **■ Arrêter** pendant le compte à rebours annule sans rien enregistrer.
 4. **■ Arrêter**, ou le bouton **Back** de la manette. La vidéo et le
    `.json` sont dans le dossier `enregistrements/` (bouton *Ouvrir le
    dossier*).
