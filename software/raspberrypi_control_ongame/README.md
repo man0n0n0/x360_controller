@@ -29,8 +29,13 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
 | `/dev/video0` | une carte d'acquisition HDMI (jeu sur console) ; ajouter `--input-format mjpeg` si l'image est saccadée |
 | `none` | pas de vidéo, seulement le `.json` |
 
-Options utiles : `--size 1920x1080` (taille de capture), `--width 1280`
-(largeur de la vidéo enregistrée, `0` = inchangée), `--fps 30`,
+Qualité : par défaut la vidéo garde la pleine résolution de l'écran, en
+H.264 `--crf 18` (visuellement sans perte ; plus bas = meilleur et plus
+lourd) avec le preset `--preset superfast`. Si le Pi n'arrive pas à suivre
+(vidéo saccadée), passer à `--preset ultrafast`, réduire avec
+`--width 1280`, ou utiliser `--encoder h264_v4l2m2m` (Pi 4).
+
+Options utiles : `--size 1920x1080` (taille de capture), `--fps 30` (ou 60),
 `--audio pulse:default` ou `--audio alsa:hw:1,0` (son), `--duration 60`,
 `--encoder h264_v4l2m2m` (encodeur matériel du Pi 4).
 

@@ -84,7 +84,7 @@ l'envoyer à la manette, au choix :
 |---|---|---|
 | Dossier | `software/raspberrypi_control_ui/` | `software/raspberrypi_control_handwrited/` |
 | Produire | on **joue** la manette à la souris dans `record.py` (`● rec`, puis overdub), éventuellement face à une vidéo ; `save` écrit le `.json` | on **écrit** les entrées soi-même : dans un `.json`, ou directement dans la liste `sequence` de `boucle.py` |
-| Jouer | `play` dans `record.py` (en boucle), ou `show.py` pour l'installation (vidéo + séquence en plein écran) | `python3 boucle.py` : envoie la liste en boucle, Ctrl+C pour arrêter |
+| Jouer | `play` dans `record.py` (en boucle), ou `show.py` pour l'installation (vidéo + séquence en plein écran, en boucle jusqu'à Ctrl+C) | `python3 boucle.py` : envoie la liste en boucle, Ctrl+C pour arrêter |
 | Dépendances | `pyserial`, `ffmpeg`, `pygame` (pour `show.py`) | `pyserial` uniquement |
 | Pour qui | réglage au geste, synchro avec une vidéo | écrire son propre programme, générer des mouvements par calcul |
 
@@ -101,7 +101,7 @@ séquence en plein écran, pour l'installation.
 ```bash
 cd software/raspberrypi_control_ui
 python3 record.py /dev/ttyACM0                         # produire
-python3 show.py gameplay1.webm gameplay1.json          # jouer (installation)
+python3 show.py gameplay1.webm gameplay1.json          # jouer en boucle (installation), Ctrl+C pour arrêter
 ```
 
 **Transport de `record.py`.**

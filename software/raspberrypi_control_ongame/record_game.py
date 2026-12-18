@@ -275,7 +275,8 @@ class Screen:
         vf = ["-vf", "scale=%d:-2" % a.width] if a.width else []
         if self.source == "wayland":
             return ["wf-recorder", "-y", "-f", self.path, "-c", "libx264",
-                    "-p", "preset=ultrafast", "-r", str(a.fps)] + (
+                    "-p", "preset=%s" % a.preset, "-p", "crf=%d" % a.crf,
+                    "-r", str(a.fps)] + (
                     ["-a"] if a.audio else [])
         if self.source == "x11":
             src = ["-f", "x11grab", "-framerate", str(a.fps), "-draw_mouse", "0"]
@@ -295,7 +296,7 @@ class Screen:
             audio = ["-f", kind, "-i", dev or "default"]
         enc = ["-c:v", a.encoder, "-pix_fmt", "yuv420p"]
         if a.encoder == "libx264":
-            enc += ["-preset", "ultrafast", "-crf", "23"]
+            enc += ["-preset", a.preset, "-crf", str(a.crf)]
         if a.audio:
             enc += ["-c:a", "aac", "-b:a", "128k"]
         return (["ffmpeg", "-hide_banner", "-nostats", "-y", "-thread_queue_size", "512"]
@@ -441,8 +442,14 @@ def main():
     ap.add_argument("--controller", type=int, help="controller index (see --list)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--size", help="capture size WxH (default: whole screen / device default)")
-    ap.add_argument("--width", type=int, default=1280,
-                    help="scale the video to this width, 0 to keep (default 1280)")
+    ap.add_argument("--width", type=int, default=0,
+                    help="scale the video to this width (default 0: full resolution)")
+    ap.add_argument("--crf", type=int, default=18,
+                    help="x264 quality, lower is better: 18 is visually lossless, "
+                    "23 is x264's default (default 18)")
+    ap.add_argument("--preset", default="superfast",
+                    help="x264 speed preset; slower ones compress better but may drop "
+                    "frames on a Pi (default superfast)")
     ap.add_argument("--input-format", help="v4l2 input format, e.g. mjpeg")
     ap.add_argument("--audio", help="also record sound, e.g. pulse:default or alsa:hw:1,0")
     ap.add_argument("--encoder", default="libx264", help="e.g. h264_v4l2m2m on a Pi 4")

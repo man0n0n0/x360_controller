@@ -10,7 +10,7 @@ ends.
     python3 show.py film.mp4 sequence.json            # or name them
     python3 show.py film.mp4 sequence.json /dev/ttyACM0
 
-Press ESC or Q at any time to stop.
+Video and sequence loop together until ESC, Q or Ctrl+C.
 
 Sequence files are the ones recorded by record.py — same format,
 no conversion step.
@@ -61,7 +61,7 @@ SEQUENCE = "gameplay1.json"     # sequence recorded with record.py
 PORT = "/dev/ttyACM0"       # USB serial port of the controller
 
 FULLSCREEN = True           # False gives a window, useful while setting up
-LOOP = False                # True restarts video and sequence together
+LOOP = True                 # restart video and sequence together until stopped
 MAX_FPS = 30                # cap the decoded frame rate; 0 = play at source rate
 HEARTBEAT = 0.4             # seconds; must stay well under the 1.5 s failsafe
 
@@ -269,6 +269,7 @@ def main():
         pygame.mixer.music.load(audio)
 
     stop = threading.Event()
+    print("playing%s — ESC, Q or Ctrl+C to stop" % (" in a loop" if LOOP else ""))
     frame_bytes = width * height * 3
     threads = []
 
@@ -349,4 +350,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl+C: main()'s finally has already put the rig at neutral.
+        pass
