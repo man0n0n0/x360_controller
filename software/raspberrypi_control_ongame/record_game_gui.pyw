@@ -17,6 +17,7 @@ console (pythonw), a crash would otherwise vanish without a trace.
 
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -180,6 +181,15 @@ class App(tk.Tk):
         self.log.pack(fill="both", **pad)
 
         self.protocol("WM_DELETE_WINDOW", self._quit)
+        # Ctrl+C (or the terminal closed) where the launcher was started:
+        # stop the recording cleanly, as the Stop button does, then close.
+        # Without this Tk turns Ctrl+C into an error and the recorder, also
+        # hit by it, could lose the window it prints to mid-stop.
+        self.signalled = False
+        for sig in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            if hasattr(signal, sig):
+                signal.signal(getattr(signal, sig),
+                              lambda *_: setattr(self, "signalled", True))
         self.after(100, self._poll)
 
     def report_callback_exception(self, *exc):
@@ -330,6 +340,9 @@ class App(tk.Tk):
 
     # -- display --------------------------------------------------------
     def _poll(self):
+        if self.signalled:            # handled here, in Tk's own thread
+            self.signalled = False
+            self._quit_on_signal()
         try:
             while True:
                 line = self.lines.get_nowait()
@@ -394,6 +407,23 @@ class App(tk.Tk):
         self.log.config(state="normal")
         self.log.delete("1.0", "end")
         self.log.config(state="disabled")
+
+    def _quit_on_signal(self):
+        """Ctrl+C in the terminal: like closing the window, without the
+        question. The recorder finalises the video and writes the JSON,
+        then the window closes in _finished(). A second Ctrl+C changes
+        nothing: the video is never cut short."""
+        if not self.proc:
+            self.destroy()
+            return
+        if self.closing:
+            return
+        self.closing = True
+        self._stop()
+        self.status.config(text="Ctrl+C : finalisation de la vidéo… "
+                           "la fenêtre se fermera toute seule")
+        print("Ctrl+C : arrêt de l'enregistrement, finalisation de la vidéo "
+              "et du JSON…", file=sys.stderr, flush=True)
 
     def _quit(self):
         """Never kill the recorder: it stops ffmpeg itself and waits for

@@ -160,6 +160,31 @@ def kill_with_this_process(proc):
     return None
 
 
+class QuietStream:
+    """stdout / stderr that never raise. When the window reading this
+    output is gone (closed, or hit by the same Ctrl+C in its terminal), a
+    print to the dead pipe would raise BrokenPipeError in the middle of
+    the stop, before the video is finalised and the sequence saved."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text):
+        try:
+            return self._stream.write(text)
+        except (OSError, ValueError):
+            return len(text)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def free_gb(path):
     """Free space, in GB, on the disk that holds path."""
     try:
@@ -933,6 +958,10 @@ def list_all():
 
 
 def main():
+    if sys.stdout is not None:
+        sys.stdout = QuietStream(sys.stdout)
+    if sys.stderr is not None:
+        sys.stderr = QuietStream(sys.stderr)
     ap = argparse.ArgumentParser(description="Record the screen and a USB controller "
                                  "into a video + sequence JSON for record.py.")
     ap.add_argument("name", nargs="?", help="output name, without extension "
