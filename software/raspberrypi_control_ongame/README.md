@@ -40,6 +40,11 @@ python3 ../raspberrypi_control_ui/show.py partie1.mp4 partie1.json
    `.json` sont dans le dossier `enregistrements/` (bouton *Ouvrir le
    dossier*).
 
+Fermer la fenêtre (✕) pendant un enregistrement l'arrête proprement :
+la fenêtre affiche « Finalisation de la vidéo… » et se ferme toute
+seule quand la vidéo est complète. Un second ✕ propose de forcer la
+fermeture, sans garantie pour la vidéo.
+
 Si une installation a échoué, il suffit de relancer le `.bat` : il
 détecte un `.venv` incomplet et le refait. On utilise `pygame-ce` (la
 version communautaire de pygame, compatible) parce que `pygame` n'a pas
@@ -80,8 +85,7 @@ La case *Aperçu en plein écran* de la fenêtre ouvre directement en plein
 `--fullscreen` pour démarrer en plein écran).
 
 **Tester la manette** affiche ce que la manette envoie, sans rien
-enregistrer. La même fenêtre marche sous Linux :
-`python3 record_game_gui.pyw`.
+enregistrer.
 
 Pour rejouer sur la manette robot depuis Windows, `record.py` / `show.py`
 demandent en plus `pip install pyserial` et ffmpeg complet (`winget install
@@ -89,12 +93,33 @@ ffmpeg`, pour `ffprobe` et `ffplay`) ; le port est `COM3`, `COM4`… (voir le
 Gestionnaire de périphériques).
 
 Sur un écran avec mise à l'échelle (125 %, 150 %), la capture d'écran
-Windows peut ne filmer qu'une partie de l'écran : passer la mise à
-l'échelle à 100 % pendant l'enregistrement.
+Windows filmait seulement une partie de l'écran. ffmpeg est maintenant
+lancé en mode « DPI aware » pour voir l'écran entier ; si la vidéo est
+encore coupée, passer la mise à l'échelle à 100 % pendant
+l'enregistrement.
 
 En ligne de commande, le script s'utilise comme sous Linux
 (`py record_game.py --list`, `--source "dshow:USB Video"`,
 `--audio "dshow:Line In (USB Audio)"`).
+
+## Sous Linux : le même lanceur
+
+`Enregistrer_une_partie.sh` fait sous Linux ce que fait le `.bat` :
+même fenêtre, mêmes boutons (enregistrer, tester la manette,
+prévisualiser, manette robot sur `/dev/ttyACM0`…).
+
+```bash
+sudo apt install python3-venv python3-tk ffmpeg   # une seule fois
+./Enregistrer_une_partie.sh
+```
+
+La première fois, il prépare un dossier `.venv` (pygame-ce,
+imageio-ffmpeg, pyserial) ; ensuite la fenêtre s'ouvre directement. Un
+`.venv` incomplet est refait tout seul. Depuis le gestionnaire de
+fichiers : clic droit → *Exécuter comme un programme*. Pour la manette
+robot, l'utilisateur doit être dans le groupe `dialout` (le lanceur le
+signale sinon), et dans le groupe `input` si aucune manette de jeu
+n'est trouvée (voir *Permissions* plus bas).
 
 ## Sources vidéo
 
@@ -107,11 +132,59 @@ En ligne de commande, le script s'utilise comme sous Linux
 | `dshow:<nom>` | une carte d'acquisition sous Windows (nom donné par `--list`) |
 | `none` | pas de vidéo, seulement le `.json` |
 
-Qualité : par défaut la vidéo garde la pleine résolution de l'écran, en
-H.264 `--crf 18` (visuellement sans perte ; plus bas = meilleur et plus
-lourd) avec le preset `--preset superfast`. Si le Pi n'arrive pas à suivre
-(vidéo saccadée), passer à `--preset ultrafast`, réduire avec
-`--width 1280`, ou utiliser `--encoder h264_v4l2m2m` (Pi 4).
+Qualité : par défaut la vidéo est réduite à **1920 pixels de large au
+plus** (jamais agrandie ; `--width 0` garde la pleine résolution, par
+exemple 2560×1600, au prix de fichiers deux fois plus lourds : environ
+14 Go pour 45 min), en H.264 `--crf 18` (visuellement sans perte ; plus
+bas = meilleur et plus lourd) avec le preset `--preset superfast`. Si le
+Pi n'arrive pas à suivre (vidéo saccadée), passer à `--preset ultrafast`,
+réduire avec `--width 1280`, ou utiliser `--encoder h264_v4l2m2m` (Pi 4).
+
+La vidéo est un **MP4 fragmenté** (un fragment et une image clé toutes
+les 2 s) : elle reste lisible même si l'enregistreur est tué ou si la
+machine plante ; on perd au plus les 2 dernières secondes. À l'arrêt, le
+script attend que ffmpeg ait fini d'écrire (« finalising video… ») et ne
+le coupe jamais avant 5 minutes.
+
+Ce qui protège la vidéo **et** le `.json` (Windows et Linux) :
+
+| Situation | Résultat |
+|---|---|
+| ■ Arrêter, bouton Back, ✕ de la fenêtre, Ctrl+C | arrêt propre : vidéo complète, `.json` calé dessus |
+| terminal fermé (Linux), Ctrl+Pause (Windows) | arrêt propre, idem |
+| enregistreur tué, second ✕ « forcer », plantage | vidéo lisible ; le `.json`, sauvegardé toutes les 5 s, est calé sur la même horloge (seules les dernières secondes manquent) ; ffmpeg s'arrête avec lui au lieu de filmer jusqu'à remplir le disque |
+| disque presque plein (moins de 0,5 Go) | arrêt propre tout seul, fichiers gardés ; la fenêtre affiche « Arrêté tout seul » |
+| moins de 2,5 Go libres au départ | l'enregistrement refuse de démarrer |
+| ffmpeg ne démarre pas (périphérique absent…) | message d'erreur de ffmpeg, aucun fichier laissé |
+
+Le `.json` est toujours écrit à côté puis échangé d'un coup : jamais de
+fichier à moitié écrit.
+
+### Réparer une vidéo illisible (« moov atom not found »)
+
+Les versions précédentes coupaient ffmpeg 20 s après l'arrêt, pendant
+qu'il réécrivait le fichier (`+faststart`) : sur une longue partie, la
+vidéo restait sans son index. Les images sont toutes là ;
+`repair_mp4.py` reconstruit l'index :
+
+```bash
+python3 repair_mp4.py partie.mp4 --dry-run   # analyse seulement
+python3 repair_mp4.py partie.mp4             # répare sur place (quelques secondes)
+python3 repair_mp4.py partie.mp4 --undo      # remet le fichier comme avant
+```
+
+Il retrouve seul la résolution et les réglages de l'encodeur, saute la
+zone abîmée par la coupure (quelques images perdues) et étale les images
+sur la durée du `.json` du même nom (sinon `--fps 30` ou
+`--duration <secondes>`). Sous Windows : `py repair_mp4.py partie.mp4`
+dans le dossier. Seule l'image est récupérée, pas le son.
+
+**La synchronisation d'une vidéo réparée n'est qu'approximative** : le
+moment exact de chaque image était dans l'index perdu. Si la machine a
+sauté des images pendant la capture, les gestes du `.json` dérivent de
+l'image par endroits (plusieurs secondes sur une partie de 45 min).
+Les enregistrements actuels (MP4 fragmenté) n'ont plus besoin de
+réparation et gardent le temps réel de chaque image.
 
 Options utiles : `--size 1920x1080` (taille de capture), `--fps 30` (ou 60),
 `--audio pulse:default` ou `--audio alsa:hw:1,0` (son), `--duration 60`,
@@ -147,7 +220,27 @@ Avec `wf-recorder` (Wayland), cet horodatage n'existe pas : le décalage
 restant (de l'ordre de 0,1 à 0,3 s) se corrige avec `--offset 0.2`
 (positif = gestes plus tard).
 
+Si la machine n'arrive pas à encoder assez vite, ffmpeg duplique des
+images plutôt que de perdre du temps : la vidéo garde la durée réelle et
+reste calée sur le `.json`. Trois garde-fous en plus :
+
+- **mesuré** : un appui enregistré au moment où l'écran change tombe
+  sur l'image qui montre ce changement, à une image près (30 ms, le
+  temps d'affichage), sans dérive ;
+- **à l'enregistrement**, le `.json` note la durée de la vidéo pour
+  laquelle il a été calé (clé `sync`), et le script affiche
+  `! SYNC: …` si la vidéo est nettement plus courte que le temps
+  enregistré (images perdues : baisser `--width` ou garder
+  `--preset superfast`) ;
+- **à la lecture**, `show.py` compare cette durée à celle du fichier
+  vidéo : une vidéo coupée, réparée ou ré-encodée depuis est signalée
+  (en rouge en haut de l'aperçu, et dans le terminal) ;
+- **si la machine décode trop lentement** pour suivre la vidéo
+  (fichier énorme, machine chargée), `show.py` saute en avant à l'instant
+  courant plutôt que de laisser l'image traîner derrière les gestes.
+
 ## Permissions (Linux)
 
 Si `--list` ne trouve aucune manette, ajouter l'utilisateur au groupe
-`input` (`sudo usermod -aG input $USER`, puis se reconnecter).
+`input` (`sudo usermod -aG input $USER`, puis se reconnecter). Pour le
+port série de la manette robot : groupe `dialout`, de la même façon.

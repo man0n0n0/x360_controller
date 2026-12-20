@@ -13,6 +13,7 @@ the installation through show.py.
     python3 record_game.py run1               # run1.mp4 + run1.json
     python3 record_game.py run1 --countdown 5 # start after 5 s instead of 20
     python3 record_game.py run1 --stop-button back   # stop from the pad
+    python3 record_game.py run1 --width 0     # full resolution (default: 1920 wide at most)
     python3 record_game.py --source /dev/video0 run1 # HDMI capture card (Linux)
     py record_game.py --source "dshow:USB Video" run1 # capture card (Windows)
     python3 record_game.py --source none run1 # controller only, no video
@@ -54,6 +55,26 @@ times are shifted to put t=0 exactly on the first frame of the file.
 wf-recorder gives no such timestamp: there the launch time is used, and
 --offset corrects what is left by hand.
 
+The video is a fragmented MP4 (a fragment every 2 s, no index to write
+at the end): it stays playable even if the recorder is killed, the
+machine crashes or the disk fills up. Stopping still waits for ffmpeg to
+exit by itself; it is terminated only after STOP_TIMEOUT. A file from an
+older version, cut during its "+faststart" pass, can be recovered with
+repair_mp4.py.
+
+Nothing is lost when things go wrong:
+  - the sequence is saved every 5 s while recording (written beside,
+    then swapped in), on the video's time base: if this script is killed
+    or the machine crashes, the video and the sequence both survive, in
+    sync, short of the last seconds;
+  - ffmpeg is tied to this script (Linux: it gets SIGINT, its clean stop,
+    if the script dies; Windows: a job object ends it), so it never keeps
+    recording alone until the disk is full;
+  - Ctrl+C, closing the terminal (SIGHUP), Ctrl+Break, the window's stop
+    or a pad button all stop cleanly; so does a disk about to be full
+    (below 0.5 GB free; a recording needs 2.5 GB free to start). A
+    recording that ended by itself exits with status 3, files kept.
+
 The sequence is cut to the video: the state the pad was in when the
 video started becomes the first frame at t=0, events after the end are
 dropped, and a closing frame at the video's duration puts every channel
@@ -70,9 +91,81 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 WINDOWS = os.name == "nt"
+STOP_TIMEOUT = 300   # s a stopped recorder gets to close the file before it is terminated
+MIN_FREE_START = 2.0   # GB free on the disk needed to start a recording
+MIN_FREE_STOP = 0.5    # GB: below this a recording stops by itself, cleanly
+CHECKPOINT = 5         # s between two saves of the sequence during a recording
+STOPPED_EARLY = 3      # exit status: the recording ended by itself (recorder
+                       # died, disk full); the video and the sequence are kept
+
+if sys.platform.startswith("linux"):
+    import ctypes
+    try:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        _LIBC = None
+    _SIGINT = int(signal.SIGINT)
+
+    def _stop_with_parent():
+        """preexec_fn: if this script dies (killed, crashed), the kernel
+        sends ffmpeg SIGINT, its clean stop, instead of leaving it
+        recording on its own until the disk is full."""
+        if _LIBC is not None:
+            _LIBC.prctl(1, _SIGINT)          # PR_SET_PDEATHSIG
+
+
+def kill_with_this_process(proc):
+    """Windows: put proc in a job killed when this script ends, so a
+    recorder whose script was killed (the window's forced close) does not
+    keep recording on its own until the disk is full. The fragmented MP4
+    it leaves stays playable. Best effort: any failure leaves things as
+    they were."""
+    if not WINDOWS:
+        return None
+    try:
+        import ctypes
+        u32, u64, size = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64), ("LimitFlags", u32),
+                        ("MinimumWorkingSetSize", size), ("MaximumWorkingSetSize", size),
+                        ("ActiveProcessLimit", u32), ("Affinity", size),
+                        ("PriorityClass", u32), ("SchedulingClass", u32)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", u64 * 6),
+                        ("ProcessMemoryLimit", size), ("JobMemoryLimit", size),
+                        ("PeakProcessMemoryUsed", size), ("PeakJobMemoryUsed", size)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                ctypes.c_void_p, u32]
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000   # KILL_ON_JOB_CLOSE
+        if (k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+                and k32.AssignProcessToJobObject(job, int(proc._handle))):
+            return job            # kept open until this process ends
+    except Exception:
+        pass
+    return None
+
+
+def free_gb(path):
+    """Free space, in GB, on the disk that holds path."""
+    try:
+        return shutil.disk_usage(os.path.dirname(os.path.abspath(path)) or ".").free / 1e9
+    except OSError:
+        return None
 
 
 def find_ffmpeg():
@@ -481,7 +574,9 @@ class Screen:
 
     def _command(self):
         a = self.args
-        vf = ["-vf", "scale=%d:-2" % a.width] if a.width else []
+        # Shrink to --width, never enlarge: a 2560-wide screen at 41 Mbit/s
+        # gives 14 GB for 45 min, more than needed to watch the game.
+        vf = (["-vf", "scale='min(%d,iw)':-2" % a.width] if a.width else [])
         if self.source == "wayland":
             return ["wf-recorder", "-y", "-f", self.path, "-c", "libx264",
                     "-p", "preset=%s" % a.preset, "-p", "crf=%d" % a.crf,
@@ -523,13 +618,24 @@ class Screen:
         enc = ["-c:v", a.encoder, "-pix_fmt", "yuv420p"]
         if a.encoder == "libx264":
             enc += ["-preset", a.preset, "-crf", str(a.crf)]
+        # A keyframe every 2 s: a fragment then always starts with one, so
+        # a recording cut short loses 2 s at most, and the player can jump
+        # anywhere (full screen toggle, catching up) without decoding up to
+        # 8 s of video first (x264's default is a keyframe every 250 frames).
+        enc += ["-g", str(max(1, int(a.fps * 2)))]
         if a.audio:
             enc += ["-c:a", "aac", "-b:a", "128k"]
         # No -thread_queue_size: ffmpeg 7+ (the one imageio-ffmpeg ships)
         # rejects it as an input option for gdigrab.
+        # Fragmented MP4: a fragment is written every 2 s, so the file is
+        # playable at every moment and a recorder killed or crashed loses
+        # 2 s at most. "+faststart" instead rewrote the whole file after
+        # the stop (minutes for a long game) and a kill during that pass
+        # left a video without its index.
         return ([FFMPEG or "ffmpeg", "-hide_banner", "-nostats", "-y"]
-                + src + audio
-                + vf + enc + ["-movflags", "+faststart", self.path])
+                + src + audio + vf + enc
+                + ["-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                   "-frag_duration", "2000000", self.path])
 
     def start(self):
         cmd = self._command()
@@ -539,13 +645,30 @@ class Screen:
         self.launch_wall, self.launch_mono = time.time(), time.monotonic()
         # Own session / process group: Ctrl+C reaches only this script,
         # which then stops the recorder cleanly so the file is finalised.
-        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
+        # On Windows also no console of its own: closing such a window
+        # would kill ffmpeg in the middle of the recording.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+                  | subprocess.CREATE_NO_WINDOW} if WINDOWS
                  else {"start_new_session": True})
+        if sys.platform.startswith("linux"):
+            group["preexec_fn"] = _stop_with_parent
+        env = None
+        if WINDOWS and self.source == "desktop":
+            # With display scaling (125 %, 150 %) Windows hands a program
+            # that is not DPI aware a shrunken screen, and gdigrab films
+            # only its top-left part. This compatibility flag makes ffmpeg
+            # see the real pixels.
+            env = dict(os.environ)
+            env["__COMPAT_LAYER"] = (env.get("__COMPAT_LAYER", "") + " HighDpiAware").strip()
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                     stderr=self.log, **group)
-        time.sleep(0.3)           # a bad option makes ffmpeg exit at once
-        if self.proc.poll() is not None:
-            raise RuntimeError("recorder exited:\n" + self._log_tail())
+                                     stderr=self.log, env=env, **group)
+        self.job = kill_with_this_process(self.proc)
+        # No wait here: the pad is read from now on, and a recorder that
+        # exits at once (bad option, no device) is caught by the main loop.
+
+    def launch_error(self):
+        """The log of a recorder that exited, as an error message."""
+        return "recorder exited:\n" + self._log_tail()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -562,16 +685,38 @@ class Screen:
                     self.proc.stdin.flush()
             except (BrokenPipeError, OSError):
                 pass
-            try:
-                self.proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.proc.terminate()
-                self.proc.wait()
+            # Never cut ffmpeg short: it is writing the last fragment and
+            # the index. Only a recorder hung for minutes is terminated.
+            start, shown = time.monotonic(), False
+            while self.proc.poll() is None:
+                waited = time.monotonic() - start
+                if waited > STOP_TIMEOUT:
+                    print("\n! recorder not responding after %d s: terminated"
+                          % STOP_TIMEOUT, file=sys.stderr)
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait()
+                    break
+                if waited >= 2:
+                    shown = True
+                    print("\rfinalising video… %d s" % waited, end="",
+                          file=sys.stderr, flush=True)
+                try:
+                    self.proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            if shown:
+                print(file=sys.stderr)
 
     def start_mono(self):
         """Monotonic time of the first frame in the file, and how it was found."""
         self.log.flush()
-        with open(self.log.name) as f:
+        # ffmpeg writes UTF-8 (device names...): never let a stray byte in
+        # the locale's code page crash the stop before the sequence is saved.
+        with open(self.log.name, encoding="utf-8", errors="replace") as f:
             text = f.read()
         m = re.search(r"Input #0.*?start: (-?[\d.]+)", text, re.S)
         if m:
@@ -603,7 +748,7 @@ class Screen:
 
     def _log_tail(self, n=15):
         self.log.flush()
-        with open(self.log.name) as f:
+        with open(self.log.name, encoding="utf-8", errors="replace") as f:
             return "".join(f.readlines()[-n:])
 
     def cleanup(self, keep=False):
@@ -643,13 +788,35 @@ def build_frames(events, t0, end):
     return frames
 
 
-def save(path, frames, video):
+def save(path, frames, video, sync=None):
     data = {"version": 1, "channels": list(CHANNELS),
             "duration": frames[-1][0] if frames else 0.0, "frames": frames}
     if video:
         data["video"] = os.path.basename(video)
-    with open(path, "w") as f:
+    if sync:
+        # How t=0 was put on the first frame, and the length of the video
+        # the times were cut to: show.py compares that length with the
+        # file it plays, so a video cut, repaired or re-encoded since, which
+        # no longer matches these times, is reported instead of replayed
+        # out of step.
+        data["sync"] = sync
+    # Written beside, then swapped in: a crash or a full disk during the
+    # write leaves the previous version whole, never half a file.
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows: the file is open elsewhere for a moment (a preview
+            # reading it). Retry rather than lose the sequence.
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
 
 
 # ---------------------------------------------------------------------
@@ -775,8 +942,9 @@ def main():
     ap.add_argument("--controller", type=int, help="controller index (see --list)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--size", help="capture size WxH (default: whole screen / device default)")
-    ap.add_argument("--width", type=int, default=0,
-                    help="scale the video to this width (default 0: full resolution)")
+    ap.add_argument("--width", type=int, default=1920,
+                    help="shrink the video to at most this width, never enlarge "
+                    "(default 1920, 0: full resolution)")
     ap.add_argument("--crf", type=int, default=18,
                     help="x264 quality, lower is better: 18 is visually lossless, "
                     "23 is x264's default (default 18)")
@@ -841,8 +1009,19 @@ def main():
     screen = None if source == "none" else Screen(source, name + ".mp4", a)
 
     events = []
-    signal.signal(signal.SIGINT, lambda *_: stopping.update(flag=True))
-    signal.signal(signal.SIGTERM, lambda *_: stopping.update(flag=True))
+    for sig in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+        # SIGHUP: the terminal the window was started from is closed.
+        # SIGBREAK: Ctrl+Break on Windows. All stop cleanly, like Ctrl+C.
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), lambda *_: stopping.update(flag=True))
+
+    if screen:
+        free = free_gb(screen.path)
+        if free is not None and free < MIN_FREE_START + MIN_FREE_STOP:
+            sys.exit("only %.1f GB free on the disk of %s: free some space first "
+                     "(a game takes several GB)" % (free, os.path.abspath(screen.path)))
+        if free is not None:
+            print("free space: %.0f GB" % free, file=sys.stderr)
 
     if a.countdown > 0 and not countdown(a.countdown, pads, state, events,
                                          stopping, stop_button):
@@ -852,12 +1031,14 @@ def main():
     if screen:
         try:
             screen.start()
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             screen.cleanup(keep=True)
             sys.exit(str(e))
     rec_start = time.monotonic()
     deadline = rec_start + a.duration if a.duration else None
     last_print = [0.0]
+    why = {"early": None}         # why the recording ended by itself
+    next_disk = [rec_start + 5]
 
     def record(t, delta):
         if delta:
@@ -872,19 +1053,77 @@ def main():
     def should_stop():
         if stopping["flag"]:
             return True
-        if deadline and time.monotonic() >= deadline:
+        now = time.monotonic()
+        if deadline and now >= deadline:
             return True
         if screen and not screen.alive():
-            print("\nrecorder stopped unexpectedly", file=sys.stderr)
+            why["early"] = "recorder"
             return True
+        if screen and now >= next_disk[0]:
+            next_disk[0] = now + 5
+            free = free_gb(screen.path)
+            if free is not None and free < MIN_FREE_STOP:
+                why["early"] = "disk"
+                return True
         return False
 
-    failed = False
+    def sync_point():
+        """(t0, how): the monotonic time of the first video frame, once
+        ffmpeg has reported it; None before."""
+        if not screen:
+            return rec_start, "recording start"
+        t0, how = screen.start_mono()
+        if how.startswith("launch") and screen.source != "wayland":
+            return None
+        return t0, how
+
+    # Checkpoints: the sequence is saved every CHECKPOINT seconds while
+    # recording, on the same time base as the final one. If this script
+    # is killed or the machine crashes, the video (fragmented MP4) and the
+    # sequence both survive, in sync, up to the last few seconds.
+    halt = threading.Event()
+
+    def checkpoints():
+        while not halt.wait(CHECKPOINT):
+            point = sync_point()
+            if point is None:
+                continue
+            t0 = point[0] - a.offset
+            try:
+                save(json_path, build_frames(list(events), t0, time.monotonic() - t0),
+                     screen.path if screen else None,
+                     {"clock": point[1].split(" (")[0], "offset": a.offset,
+                      "provisional": True})
+            except Exception:
+                pass                  # the next checkpoint or the final save will do
+    saver = threading.Thread(target=checkpoints, daemon=True)
+    saver.start()
+
+    failed = launch_failed = False
     try:
         read_pad(pads, state, record, should_stop, stop_button)
     finally:
         rec_stop = time.monotonic()
+        halt.set()
+        saver.join()
         print("\nstopping…", file=sys.stderr)
+        if why["early"] == "recorder":
+            print("! the recorder stopped by itself:\n" + screen._log_tail(),
+                  file=sys.stderr)
+            # Gone before its first frame: a launch failure (bad device,
+            # option), nothing worth keeping.
+            launch_failed = (rec_stop - rec_start < 5
+                             and not (os.path.exists(screen.path) and screen.duration()))
+        elif why["early"] == "disk":
+            print("! the disk is almost full: recording stopped to keep the video "
+                  "and the controls intact", file=sys.stderr)
+        if launch_failed:
+            message = screen.launch_error()
+            screen.cleanup(keep=True)
+            for f in (screen.path, json_path):
+                if os.path.exists(f):
+                    os.remove(f)
+            sys.exit(message)
         if screen:
             screen.stop()
             t0, how = screen.start_mono()
@@ -892,14 +1131,32 @@ def main():
             if end is None:
                 failed = True
                 print("! the video could not be read, sequence kept on the "
-                      "recording time", file=sys.stderr)
+                      "recording time.\n  To try to recover it: python3 %s %s"
+                      % (os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "repair_mp4.py"), screen.path), file=sys.stderr)
                 end = rec_stop - t0
-            screen.cleanup(keep=failed)
+            screen.cleanup(keep=failed or why["early"] == "recorder")
         else:
             t0, how, end = rec_start, "recording start", rec_stop - rec_start
         t0 -= a.offset
         frames = build_frames(events, t0, end)
-        save(json_path, frames, screen.path if screen and not failed else None)
+        sync = None
+        if screen and not failed:
+            sync = {"clock": how.split(" (")[0], "offset": a.offset,
+                    "video_duration": round(end, 3)}
+            # The video must span the time from its first frame to the
+            # stop (ffmpeg duplicates frames rather than lose time when the
+            # machine falls behind). Much shorter means frames were lost
+            # with their timing: the controls would drift from the picture.
+            # (Not for a recorder that died: its file just ends early.)
+            captured = rec_stop - (t0 + a.offset)
+            if why["early"] != "recorder" and end < captured - 2.0:
+                sync["warning"] = "video %.1f s for %.1f s captured" % (end, captured)
+                print("! SYNC: the video lasts %.1f s but %.1f s were captured: frames"
+                      " were lost,\n  the controls may drift from the picture. Try a"
+                      " lower --width or a faster --preset." % (end, captured),
+                      file=sys.stderr)
+        save(json_path, frames, screen.path if screen and not failed else None, sync)
         print("synced on the %s" % how, file=sys.stderr)
         if screen and not failed:
             print("video     %s  (%.1f s)" % (screen.path, end))
@@ -907,7 +1164,8 @@ def main():
         print("replay:   %s, then load %s"
               % (os.path.join("..", "raspberrypi_control_ui", "record.py"),
                  screen.path if screen and not failed else json_path))
-
+    if why["early"]:
+        sys.exit(STOPPED_EARLY)
 
 if __name__ == "__main__":
     main()

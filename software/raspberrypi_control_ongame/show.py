@@ -206,6 +206,44 @@ def probe(ffmpeg, path):
     return w, h, fps, has_audio
 
 
+def video_duration(ffmpeg, path):
+    """Length of the video in seconds, from ffmpeg's banner, or None."""
+    out = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
+                         text=True, errors="replace", **NO_WINDOW).stderr
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", out)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else None
+
+
+def sync_warning(ffmpeg, video, sequence):
+    """A line of text if the sequence was not made for this video file.
+
+    record_game.py cuts the sequence to the video and writes the video's
+    length in it ("sync": {"video_duration"}; older files: "duration", the
+    closing entry at the end of the video). A file that no longer has that
+    length was cut, repaired or re-encoded since: its frames no longer sit
+    at the times the controls were recorded against."""
+    with open(sequence) as f:
+        data = json.load(f)
+    sync = data.get("sync") or {}
+    if sync.get("provisional"):
+        # Saved by a checkpoint of a recording that was interrupted: same
+        # time base as the video, only shorter by the last few seconds.
+        return None
+    expected = sync.get("video_duration")
+    same_name = (os.path.splitext(os.path.basename(video))[0]
+                 == os.path.splitext(os.path.basename(sequence))[0])
+    if expected is None and (data.get("video") == os.path.basename(video)
+                             or (not data.get("video") and same_name)):
+        expected = data.get("duration")
+    actual = video_duration(ffmpeg, video)
+    if sync.get("warning"):
+        return "sync: %s at recording time" % sync["warning"]
+    if expected and actual and abs(actual - expected) > 1.0:
+        return ("sync: video %.1f s, controls recorded for %.1f s"
+                % (actual, expected))
+    return None
+
+
 def open_video(ffmpeg, path, width, height, fps, start=0.0):
     """Start ffmpeg decoding to raw RGB frames on stdout.
 
@@ -416,6 +454,10 @@ def main():
 
     ffmpeg = find_ffmpeg()
     frames = load_sequence(sequence)
+    out_of_sync = sync_warning(ffmpeg, video, sequence)
+    if out_of_sync:
+        print("! %s: the controls may not match the picture" % out_of_sync,
+              file=sys.stderr)
     duration = frames[-1][0] if frames else 0.0
     # Preview: the rig moves only if a port is given, and an unreachable
     # one only shows in the overlay. Installation: the rig is required.
@@ -459,6 +501,7 @@ def main():
           % (" in a loop" if loop else ""))
 
     stop = threading.Event()
+    slow_warned = False
     frame_bytes = width * height * 3
     threads = []
 
@@ -483,6 +526,8 @@ def main():
             start_at = 0.0                    # where the current decoder started
             shown = dict(NEUTRAL)             # overlay state, rebuilt each pass
             next_delta = 0
+            last_blit = 0.0                  # monotonic time of the last frame shown
+            last_reseek = 0.0                # ...and of the last skip ahead
             while not stop.is_set():
                 raw = proc.stdout.read(frame_bytes)
                 if len(raw) < frame_bytes:
@@ -525,10 +570,31 @@ def main():
                 # move on: dropping a frame is invisible, while showing
                 # every frame late would let the picture drift out of
                 # sync with the controller for good.
+                # But never skip for long: on a machine that decodes slower
+                # than real time every frame is late, and skipping them all
+                # left the window black. Show one at least every 0.2 s.
                 due = start_at + index / fps
-                late = clock() - due
-                if late > 1.0 / fps:
+                now = time.monotonic()
+                late = now - t0 - due
+                if late > 1.0 and now - last_reseek > 5.0:
+                    # The decoder cannot keep up (slow machine, huge file):
+                    # catching up frame by frame would never happen, and
+                    # the picture would trail the controls more and more.
+                    # Restart it at the current instant instead, as for a
+                    # change of size: a visible jump, but back in sync.
+                    if not slow_warned:
+                        print("! this machine decodes the video slower than real "
+                              "time: skipping ahead to stay in sync", file=sys.stderr)
+                        slow_warned = True
+                    close_video(proc)
+                    start_at = clock()
+                    proc = open_video(ffmpeg, video, width, height, fps, start_at)
+                    index = 0
+                    last_reseek = now
                     continue
+                if late > 1.0 / fps and now - last_blit < 0.2:
+                    continue
+                last_blit = now
                 if late < 0:
                     time.sleep(-late)
 
@@ -541,6 +607,9 @@ def main():
                         next_delta += 1
                     draw_overlay(pygame, screen, shown, min(now, duration), duration,
                                  font, (rig_text, rig_ok))
+                    if out_of_sync:
+                        line = font.render(out_of_sync, True, (255, 90, 90), (0, 0, 0))
+                        screen.blit(line, (10, 10))
                 pygame.display.flip()
 
             close_video(proc)

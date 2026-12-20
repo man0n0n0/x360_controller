@@ -26,6 +26,8 @@ fichier est écrit par `record.py` et lu par `record.py` et
 | `channels` | liste des canaux existants, à titre informatif |
 | `duration` | horodatage de la dernière image, en secondes |
 | `frames` | les événements, dans l'ordre chronologique |
+| `video` | facultatif : nom de la vidéo enregistrée avec la séquence |
+| `sync` | facultatif (`record_game.py`) : `clock` (horloge du calage), `offset`, `video_duration` (durée de la vidéo pour laquelle les temps sont calés), `warning` si des images ont été perdues, `provisional` si l'enregistrement a été interrompu (sauvegarde intermédiaire, calée sur la vidéo mais plus courte) |
 
 ## Les `frames`
 

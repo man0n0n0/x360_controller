@@ -79,6 +79,11 @@ def load_recorder():
     return module
 
 
+# The environment before record_game.py adds its SDL settings: on Linux
+# it selects SDL's "dummy" video driver (the recorder opens no window),
+# which would leave the preview playing in an invisible window.
+PREVIEW_ENV = dict(os.environ)
+
 try:
     record_game = load_recorder()  # sources and devices, same code as the CLI
 except BaseException:
@@ -107,6 +112,8 @@ class App(tk.Tk):
         self.lines = queue.Queue()
         self.mode = None              # "rec" or "test" while a child runs
         self.last_video = None
+        self.closing = False          # window closes once the child is done
+        self.sync_warning = False     # the recorder reported lost frames
 
         pad = dict(padx=8, pady=4)
         form = ttk.Frame(self)
@@ -234,11 +241,19 @@ class App(tk.Tk):
             return
         if self.mode:
             return
-        name = self.name.get().strip() or self._new_name()
+        # A file name valid on Windows too: no \ / : * ? " < > |, no
+        # trailing dot or space, no .mp4 / .json typed in.
+        name = self.name.get().strip()
+        if name.lower().endswith((".mp4", ".json")):
+            name = os.path.splitext(name)[0]
+        name = "".join("_" if c in '\\/:*?"<>|' or ord(c) < 32 else c
+                       for c in name).rstrip(". ") or self._new_name()
+        self.name.set(name)
         os.makedirs(OUT_DIR, exist_ok=True)
         path = os.path.join(OUT_DIR, name)
-        if os.path.exists(path + ".json") and not messagebox.askyesno(
-                "Enregistrer", "%s existe déjà. Le remplacer ?" % name):
+        if (os.path.exists(path + ".json") or os.path.exists(path + ".mp4")) \
+                and not messagebox.askyesno(
+                    "Enregistrer", "%s existe déjà. Le remplacer ?" % name):
             return
         source = self.video_opts[self.video.current()][0]
         audio = self.audio_opts[self.audio.current()][0]
@@ -253,6 +268,7 @@ class App(tk.Tk):
             wait = 20
         args += ["--countdown", str(wait)]
         self.last_video = path + ".mp4" if source != "none" else path + ".json"
+        self.sync_warning = False
         self._clear_log()
         self._start(args, "rec")
         self.rec_btn.config(text="■ Arrêter")
@@ -302,7 +318,7 @@ class App(tk.Tk):
                 and os.path.exists(self.last_video):
             args.insert(1, self.last_video)
         # Its own process: closing the preview never touches a recording.
-        subprocess.Popen([python_exe()] + args, cwd=HERE,
+        subprocess.Popen([python_exe()] + args, cwd=HERE, env=PREVIEW_ENV,
                          creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
 
     def _open_folder(self):
@@ -320,7 +336,16 @@ class App(tk.Tk):
                 if line is None:
                     self._finished()
                 elif "● rec" in line:
-                    self.status.config(text=line.strip())   # live counter
+                    if not self.closing:
+                        self.status.config(text=line.strip())   # live counter
+                elif "finalising video" in line:
+                    n = line.split("…", 1)[-1].strip()
+                    self.status.config(text="Finalisation de la vidéo… %s" % n
+                                       + (" (la fenêtre se fermera toute seule)"
+                                          if self.closing else ""))
+                elif line.startswith("! SYNC"):
+                    self.sync_warning = True
+                    self._append(line)
                 elif "starting in" in line:
                     n = line.split("starting in", 1)[1].split("s", 1)[0].strip()
                     self.status.config(text="Départ dans %s s : lancez le jeu" % n)
@@ -331,6 +356,9 @@ class App(tk.Tk):
         self.after(100, self._poll)
 
     def _finished(self):
+        if self.closing:              # asked to quit: the video is now complete
+            self.destroy()
+            return
         ok = self.proc.returncode == 0
         self.proc_status = self.proc.returncode
         mode, self.mode, self.proc = self.mode, None, None
@@ -341,6 +369,12 @@ class App(tk.Tk):
         if mode == "rec":
             if self.proc_status == record_game.CANCELLED:
                 self.status.config(text="Annulé avant le départ : rien d'enregistré")
+            elif self.proc_status == record_game.STOPPED_EARLY:
+                self.status.config(text="Arrêté tout seul (voir ci-dessous) : vidéo et "
+                                   "commandes gardées, synchronisées")
+            elif ok and self.sync_warning:
+                self.status.config(text="Terminé, mais des images ont été perdues : "
+                                   "vérifiez avec Prévisualiser")
             elif ok:
                 self.status.config(text="Terminé : %s" % os.path.basename(self.last_video))
                 self._append("→ dans record.py : load %s" % self.last_video)
@@ -362,16 +396,25 @@ class App(tk.Tk):
         self.log.config(state="disabled")
 
     def _quit(self):
+        """Never kill the recorder: it stops ffmpeg itself and waits for
+        the video to be complete; the window closes in _finished()."""
+        if not self.proc:
+            self.destroy()
+            return
+        if self.closing:              # second click on ✕ while finalising
+            if messagebox.askyesno(
+                    "Quitter", "La vidéo est encore en cours de finalisation.\n"
+                    "Fermer maintenant peut la rendre illisible. Forcer la fermeture ?",
+                    icon="warning", default="no"):
+                self.proc.kill()
+                self.destroy()
+            return
         if self.mode == "rec" and not messagebox.askyesno(
                 "Quitter", "Un enregistrement est en cours. L'arrêter et quitter ?"):
             return
-        if self.proc:
-            self._stop()
-            try:
-                self.proc.wait(timeout=20)   # let the video be finalised
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.destroy()
+        self.closing = True
+        self._stop()
+        self.status.config(text="Finalisation de la vidéo… la fenêtre se fermera toute seule")
 
 
 if __name__ == "__main__":
