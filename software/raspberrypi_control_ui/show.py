@@ -57,8 +57,8 @@ import time
 # Settings — edit these for the installation, or pass them on the
 # command line, which overrides them.
 # ---------------------------------------------------------------------
-VIDEO = "gameplay1.webm"        # video file to play
-SEQUENCE = "gameplay1.json"     # sequence recorded with record.py
+VIDEO = "partie_20261218_212051.mp4"        # video file to play
+SEQUENCE = "partie_20261218_212051.json"     # sequence recorded with record.py
 # USB serial port of the controller; on Windows, see Device Manager.
 PORT = "COM3" if os.name == "nt" else "/dev/ttyACM0"
 
